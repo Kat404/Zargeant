@@ -24,7 +24,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sandbox_linux = @import("sandbox_linux.zig");
-const sandbox_profile = @import("sandbox_profile.zig");
+
+// Public re-export: the profile module is part of the sandbox's public
+// surface (a caller declares a Profile to spawn a tool with). Tests that
+// exercise the sandbox from OUTSIDE the module (tests/sandbox_fail_closed.zig)
+// need the type without reaching into the file system layout.
+pub const sandbox_profile = @import("sandbox_profile.zig");
 
 // =============================================================================
 // Comptime BPF — merged startup syscalls + default profile allow/deny.
@@ -647,6 +652,67 @@ pub const SandboxError = error{
     InvalidArgv,
 };
 
+/// Errors of `Sandbox.apply` (explicit set — never `anyerror`).
+pub const SandboxApplyError = error{
+    /// A declared rule could not be applied: the sandbox would run with a
+    /// policy that is not the declared one.
+    RuleNotApplied,
+    /// The kernel does not support Landlock (< 5.13).
+    LandlockUnsupported,
+    /// The Landlock ruleset could not be created.
+    RulesetCreationFailed,
+    /// The profile declares more rules than the applier can track.
+    TooManyRules,
+    /// landlock_restrict_self failed.
+    RestrictSelfFailed,
+};
+
+/// Exit code reserved for "a declared Landlock rule could not be applied".
+/// Full map: 1 = buildFromProfile legacy · 123 = seccomp · 124 =
+/// landlock_restrict_self · 125 = rule not applied · 126 = NNP · 127 = execve.
+const exit_code_rule_not_applied: u8 = 125;
+
+/// The marker that identifies the fail-closed diagnostic on stderr.
+const diagnostic_marker = "landlock rule not applied";
+
+/// Write the fail-closed diagnostic: ONE line on stderr (fd 2), no
+/// allocation, a single write(2). The line names the rule that could not
+/// be applied AND the errno, so the next CI run says WHICH rule failed and
+/// WHY instead of showing a puzzling EACCES (S2).
+fn writeRuleFailure(failure: sandbox_profile.RuleFailure) void {
+    var buf: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "zargeant-sandbox: {s}: path={s} errno={d} ({s}) stage={s}\n", .{
+        diagnostic_marker,
+        failure.path,
+        failure.errno,
+        errnoName(failure.errno),
+        @tagName(failure.stage),
+    }) catch return;
+    _ = std.os.linux.write(2, line.ptr, line.len);
+}
+
+/// The conventional name of a Linux errno ("ENOTDIR", "EACCES", ...).
+/// The numeric errno in the diagnostic is the machine-readable part; this
+/// is the human-readable companion.
+fn errnoName(errno: u32) []const u8 {
+    return switch (errno) {
+        1 => "EPERM",
+        2 => "ENOENT",
+        5 => "EIO",
+        9 => "EBADF",
+        13 => "EACCES",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        22 => "EINVAL",
+        23 => "ENFILE",
+        24 => "EMFILE",
+        36 => "ENAMETOOLONG",
+        40 => "ELOOP",
+        89 => "ENOSYS",
+        else => "EUNKNOWN",
+    };
+}
+
 /// Namespace for the public sandbox API.
 pub const Sandbox = struct {
     /// Gate: succeed iff the running kernel supports Landlock (≥5.13).
@@ -665,10 +731,29 @@ pub const Sandbox = struct {
     /// NOT applied here — applying Seccomp would kill the caller (the test
     /// runner). For end-to-end sandbox isolation, use `spawnToolSubprocess`
     /// which forks first and applies both filters in the child.
-    pub fn apply(profile: sandbox_profile.Profile) !void {
-        var applied = try sandbox_profile.buildFromProfile(std.heap.page_allocator, profile);
+    ///
+    /// A rule that cannot be applied is an ERROR here (S1): the caller
+    /// must not keep running with a policy that is not the declared one.
+    pub fn apply(profile: sandbox_profile.Profile) SandboxApplyError!void {
+        var report: sandbox_profile.ApplyReport = undefined;
+        const outcome = sandbox_profile.buildFromProfile(
+            std.heap.page_allocator,
+            profile,
+            &report,
+        ) catch |err| switch (err) {
+            error.LandlockUnsupported => return error.LandlockUnsupported,
+            error.RulesetCreationFailed => return error.RulesetCreationFailed,
+            error.TooManyRules => return error.TooManyRules,
+        };
+        var applied = switch (outcome) {
+            .applied => |a| a,
+            .failed => return error.RuleNotApplied,
+        };
         defer applied.deinit();
-        try sandbox_linux.Landlock.restrictSelf(applied.landlock_fd);
+        sandbox_linux.Landlock.restrictSelf(applied.landlock_fd) catch |err| switch (err) {
+            error.Unsupported => return error.LandlockUnsupported,
+            else => return error.RestrictSelfFailed,
+        };
     }
 
     /// Spawn a sandboxed tool subprocess. The child applies Landlock
@@ -746,9 +831,43 @@ pub const Sandbox = struct {
             //     See `odd/tasks/s1-wu-1.1-sandbox-fail-closed.md` for the
             //     surface mapping (123 = Seccomp, 124 = Landlock, 126 = NNP,
             //     1 = buildFromProfile legacy).
-            const applied = sandbox_profile.buildFromProfile(allocator, profile) catch {
+            //
+            // FAIL-CLOSED (sandbox-landlock-fail-closed, S1/S2): a declared
+            // rule that cannot be applied is NOT skipped. The profile module
+            // has no I/O, so the failure travels as DATA (path + errno); THIS
+            // path writes ONE diagnostic line on stderr (fd 2) and exits with
+            // 125. Continuing here would run the tool with a policy that is
+            // not the declared one — the silent fail-open this feature
+            // removes.
+            var report: sandbox_profile.ApplyReport = undefined;
+            const outcome = sandbox_profile.buildFromProfile(allocator, profile, &report) catch {
+                // Legacy code 1: the ruleset itself could not be created
+                // (kernel < 5.13 or landlock_create_ruleset failed).
                 std.os.linux.exit_group(1);
             };
+            const applied = switch (outcome) {
+                .applied => |a| a,
+                .failed => |failure| {
+                    writeRuleFailure(failure);
+                    std.os.linux.exit_group(exit_code_rule_not_applied);
+                },
+            };
+
+            // 1b. S3: the tool binary itself must be executable, even when
+            //     the distro exposes it through a symlink or keeps it outside
+            //     the declared EXECUTE directories. The rule is attached to
+            //     the RESOLVED path of the binary (Landlock attaches a rule
+            //     to the final inode, so the rule covers the access through
+            //     the symlink).
+            if (argv.len > 0) {
+                switch (sandbox_profile.addToolExecuteRule(applied.landlock_fd, argv[0])) {
+                    .applied, .absent => {},
+                    .failed => |failure| {
+                        writeRuleFailure(failure);
+                        std.os.linux.exit_group(exit_code_rule_not_applied);
+                    },
+                }
+            }
 
             // 1. PR_SET_NO_NEW_PRIVS FIRST — without it, restrictSelf returns
             //    EPERM deterministically on non-root hosts. Fail-closed.
@@ -860,14 +979,18 @@ const test_profile = sandbox_profile.Profile{
         // The loader needs EXECUTE on the FILE (the kernel opens it with
         // FMODE_EXEC); on the directory it would also make every binary
         // under it executable. Landlock v1 allows a file rule with
-        // FS_EXECUTE only. Paths that do not exist are skipped.
-        .{ .path = "/usr/lib/ld-linux-x86-64.so.2", .access = .{ .read = true, .execute = true } },
-        .{ .path = "/lib64/ld-linux-x86-64.so.2", .access = .{ .read = true, .execute = true } },
-        .{ .path = "/lib/ld-linux-x86_64.so.2", .access = .{ .read = true, .execute = true } },
-        .{ .path = "/lib/ld-musl-x86_64.so.1", .access = .{ .read = true, .execute = true } },
+        // FS_EXECUTE only. The loader lives in a different place on every
+        // distribution, so the candidates are OPTIONAL: the ones that do
+        // not exist here are skipped (and reported as absent), while a
+        // candidate that exists and cannot be attached is a fail-closed
+        // failure like any other rule.
+        .{ .path = "/usr/lib/ld-linux-x86-64.so.2", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/lib64/ld-linux-x86-64.so.2", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/lib/ld-linux-x86_64.so.2", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/lib/ld-musl-x86_64.so.1", .access = .{ .read = true, .execute = true }, .optional = true },
         .{ .path = "/usr/lib", .access = .{ .read = true } },
         .{ .path = "/lib", .access = .{ .read = true } },
-        .{ .path = "/etc/ssl", .access = .{ .read = true } },
+        .{ .path = "/etc/ssl", .access = .{ .read = true }, .optional = true },
     },
     .allowed_syscalls = &[_]u32{},
     .denied_syscalls = &[_]u32{},

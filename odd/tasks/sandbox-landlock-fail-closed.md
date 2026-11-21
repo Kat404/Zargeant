@@ -1,0 +1,109 @@
+# Sandbox fail-closed — que la política aplicada sea la política declarada
+
+**Feature**: `sandbox-landlock-fail-closed`
+**Mode**: ODD + Strict TDD (RED→GREEN)
+**Source-of-truth priority**: code > este doc. Si el código y el doc discrepan, el código gana y el doc se actualiza.
+**Branch**: `feat/sandbox-landlock-fail-closed` (desde `main` @ `7cca3f3`)
+**Alcance**: la aplicación de las reglas Landlock del sandbox y su observabilidad. Fuera de alcance: el filtro seccomp, la política en sí (qué syscalls o rutas se permiten), el port a macOS y cualquier cambio de permisos.
+
+## Goal
+
+Que el sandbox **falle cerrado** cuando no puede aplicar la política que dice aplicar, y que el fallo sea **diagnosticable**: hoy una regla que no se aplica degrada el sandbox en silencio, y el síntoma aparece como un `EACCES` puzzling en un entorno ajeno.
+
+## Context
+
+El 2026-11-21, el CI de GitHub empezó a fallar 3 tests del sandbox en el runner de `ubuntu-latest`:
+
+```
+106/226 runtime.test.tools thread spawns /bin/sleep N and waitpid returns after N ms...FAIL
+175/226 sandbox.test.Sandbox.spawnToolSubprocess child /etc/shadow EACCES.../bin/sh: 1: exec: cat: Permission denied
+223 passed; 0 skipped; 3 failed.
+```
+
+**Prueba de que no es del bump a Zig 0.17.1**: se re-ejecutó el run verde de `main` (commit `c9c9654`, Zig **0.17.0**, código intacto) en el runner de hoy → falla con **los mismos 3 tests y los mismos mensajes**. Además, el mismo código pasa 226/226 en un contenedor `ubuntu:24.04` limpio con 0.17.0 y con 0.17.1.
+
+**Mecanismo**: el hijo enjaulado arranca (`/bin/true` pasa, test 173) pero su `exec` de la herramienta da `EACCES`. Es decir: la regla que concede `FS_EXECUTE` sobre `/usr/bin` no está surtiendo efecto en el runner, y lo que falla es el `execve` del binario (el intérprete ELF se abre con `FMODE_EXEC`, así que sin `EXECUTE` el `execve` falla con `EACCES`).
+
+**El defecto de fondo** (`src/sandbox_profile.zig:186` y `:196`):
+
+```zig
+const fd = std.posix.openat(..., .{ .PATH = true, .CLOEXEC = true }, 0) catch continue;
+...
+sandbox_linux.Landlock.addPathBeneathRule(ruleset_fd, fd, allowed_access) catch continue;
+```
+
+Si el `openat` de una regla falla, o si `addPathBeneathRule` falla, la regla **se salta sin error y sin log**. El sandbox sigue vivo con una política más laxa de la declarada: un **fail-open silencioso** en una frontera de seguridad. El propio código lo dice en otro sitio: *"Fail-closed is the only correct posture on a security boundary"* (`src/sandbox.zig`, S1/WU-1.1).
+
+**Hoy el diagnóstico es imposible**: no queda rastro de qué regla falló ni con qué errno. Peor: el test `sandbox_profile does not write to stdout or stderr` es un **placeholder** (`try testing.expect(true)`), o sea que ni siquiera afirma lo que su nombre promete.
+
+## Specs
+
+### S1 — Una regla que no se aplica debe fallar cerrado, no degradar en silencio
+
+Requisito: si el `openat` de una regla o su `addPathBeneathRule` falla, el hijo **aborta** con un código de salida distinguible. El sandbox nunca continúa con una política incompleta.
+
+Código nuevo reservado: **125 = "regla Landlock no aplicada"**. Mapa completo y sin colisiones: `1` = fallo legado de `buildFromProfile` · `123` = filtro seccomp no instalado · `124` = `landlock_restrict_self` falló · **`125` = regla Landlock no aplicada (nuevo)** · `126` = `PR_SET_NO_NEW_PRIVS` falló · `127` = `execve` falló.
+
+Verbatim del usuario: *"Cerrar el fail-open del sandbox y recuperar el CI"* y *"fail-closed: si una regla no se aplica, el hijo aborta con codigo distinguible"*.
+
+### S2 — El diagnóstico dice QUÉ regla falló y con qué errno
+
+Requisito: cuando una regla no se aplica, el fallo nombra la ruta de la regla y el errno. Sin ese dato, el siguiente CI vuelve a ser un misterio.
+
+Restricción: el diagnóstico no puede contaminar la stdout del hijo (es la salida de la herramienta) ni el TUI en producción. Verbatim: *"un guard que fije la equivalencia"* (política declarada == aplicada).
+
+**Contrato cerrado (lo decide el padre; el worker no lo reinterpreta)**:
+- `src/sandbox_profile.zig` **no escribe nada** a stdout ni stderr: sigue siendo un módulo sin I/O (ese es elmerkeno del test placeholder de L5). La información de qué regla falló viaja como **dato de retorno**, no como impresión.
+- `src/sandbox.zig` (el camino del hijo) es quien escribe **una sola línea de diagnóstico por stderr (fd 2)** y luego `exit_group(125)`. stderr es heredado por el hijo hoy (los tests existentes capturan ahí el error de la shell), así que la línea llega al log del CI y a la terminal sin cambiar la topología de pipes.
+- La línea dice: qué ruta de regla falló y qué errno. Formato fijo, sin asignaciones, un solo write.
+
+### S3 — La regla de EXECUTE debe cubrir la ruta real del binario, no solo el directorio declarado
+
+Requisito: granting `FS_EXECUTE` debe llegar al binario aunque la distro lo exponga por un symlink o con otro layout (`/bin` → `/usr/bin`, `/usr/bin` → `/bin`, `/opt/...`). El sandbox no puede depender de que el directorio declarado coincida con el directorio real.
+
+### S4 — La política aplicada debe ser verificable contra la declarada
+
+Requisito: un guard que falle si el sandbox puede ejecutar un binario que la política declarada no autoriza, y que falle si una política declarada no llega a aplicarse. La equivalencia "declarado == aplicado" tiene que ser observable, no una creencia.
+
+### S5 — El fallo fail-closed no puede ser un fail-open disfrazado
+
+Requisito: el camino fail-closed **no** puede dejar al hijo sin sandbox y sin restringir (degradar a "sin Landlock" sería peor que no sandboxear). El hijo que aborta por una regla ausente no ejecuta la herramienta.
+
+Verbatim del usuario: *"Efecto: CI de main vuelve a verde"*.
+
+## Tasks
+
+| # | Specs | Cambio | Ruta | Riesgo | Commit |
+|---|---|---|---|---|---|
+| T-1 | S1, S2 | Fail-closed: `buildFromProfile` propaga el fallo de regla; el hijo aborta con 125 y escribe el diagnóstico (ruta + errno) por un canal que no contamine stdout ni el TUI | `src/sandbox_profile.zig`, `src/sandbox.zig` | item 2 | WIP (sin commit final) |
+| T-2 | S3 | Cobertura de `FS_EXECUTE` sobre la ruta real: resolver la ruta real de cada directorio con EXECUTE y del binario de `argv[0]` antes de añadir la regla | `src/sandbox_profile.zig`, `src/sandbox.zig` | item 2 | WIP (sin commit final) |
+| T-3 | S4 | Guard de equivalencia: la política declarada y la aplicada coinciden; una regla no aplicada se detecta | `tests/sandbox_fail_closed.zig` (nuevo) | item 2 | WIP (sin commit final) |
+| T-4 | S1..S5 | Wiring de los tests en el build system y en el runner | `build.zig`, `justfile`, `AGENTS.md` | item 3 | pendiente |
+| T-5 | S1..S5 | Cierre: Log + commit final | `odd/tasks/` | none | pendiente |
+
+**Riesgo**: item 2 (security). La Spec S1 nombra item 2 → **verificador independiente obligatorio** (además del review nativo RDD).
+
+**Trigger de writer**: T-1 y T-2 son una sola unidad de comportamiento (no se pueden partir: el fix del fail-open y el de la cobertura de EXECUTE tocan la misma función de aplicación de reglas) → **inline o un único writer**, nunca dos en paralelo.
+
+## Log
+
+**L1** (2026-11-21, verbatim, decisión del usuario en el question tool) — "Cerrar el fail-open del sandbox y recuperar el CI"
+
+**L2** (2026-11-21) — **La causa raíz del CI rojo sigue sin determinarse, y eso es justamente lo que hay que arreglar**: el runner de GitHub rompe el sandbox enjaulado y el código se traga el motivo. Con S1+S2 el próximo run del CI **dirá** qué regla falló y con qué errno; con S3 el sandbox deja de depender del layout de directorios de la distro.
+
+**L3** (2026-11-21) — **Evidencia acumulada del incidente** (para no perderla): `main` re-ejecutado hoy (commit `c9c9654`, Zig 0.17.0, código intacto) → mismos 3 fallos, mismos mensajes. Contenedor `ubuntu:24.04` limpio con Zig 0.17.0 y 0.17.1 → 226/226 verdes. Podman local (Alpine, imagen re-horneada con 0.17.1) → 14/14 steps, 226/226. ⇒ el fallo es del **entorno del runner**, no del código del bump.
+
+**L4** (2026-11-21) — **Lo que NO es la causa** (descartado con medición): (a) el filtro seccomp mata con `KILL_PROCESS` (SIGSYS), no con `EACCES`; (b) el stdlib de syscalls crudos es prácticamente idéntico entre 0.17.0 y 0.17.1 (`std/os/linux.zig`: 1 línea; `std/posix.zig`: solo `cmsghdr`); (c) las reglas Landlock se construyen con `handled_access_fs` de bits v1, así que el kernel infiere ABI v1 en cualquier kernel ≥5.13 (semántica de fichero idéntica en todos ellos); (d) `landlock_create_ruleset` con `flags = 0` + `path_beneath_attr` de 16 bytes es v1 en todos los kernels.
+
+**L6** (2026-11-21) — **Decisiones de diseño que el padre cierra para que el worker no las adivine**: (a) el código de salida nuevo es **125**; (b) `sandbox_profile.zig` sigue siendo un módulo **sin I/O** y reporta el fallo de regla **como dato**; (c) la escritura del diagnóstico vive en el camino del hijo de `src/sandbox.zig` y va a **stderr (fd 2)**, heredado como hoy, en **una sola línea**; (d) el mecanismo de transporte del dato es libre (error + out-param, o un result union) — lo que importa es que no se pierda y que el módulo siga sin I/O; (e) la cobertura de `FS_EXECUTE` de S3 se resuelve **resolviendo la ruta real** (realpath) de cada directorio con EXECUTE y del binario de `argv[0]`, añadiendo la regla sobre la ruta resuelta (Landlock adjunta la regla al inodo final, asi que la regla sobre la ruta resuelta cubre el acceso por el symlink).
+
+**L5** (2026-11-21) — **Placeholder que este feature debe reemplazar**: `src/sandbox_profile.zig:339` — `test "sandbox_profile does not write to stdout or stderr" { try testing.expect(true); }` afirma nada. Si S2 introduce una escritura de diagnóstico, ese test debe volverse real (y la escritura debe ir por un canal que no sea stdout ni stderr del hijo).
+
+
+**L7** (2026-11-21) — **Worker `mwpplxod-1-383c`: T-1, T-2 y T-3 implementadas y en verde** (sin commit al momento de la pausa). Mecanismo: `buildFromProfile` devuelve el fallo de regla **como dato** (`RuleFailure{ path, errno, stage }`; `RuleState{ applied, absent }` por regla; `ApplyReport` con contadores) y el modulo `sandbox_profile.zig` **sigue sin I/O**. El camino del hijo en `src/sandbox.zig` escribe **una** linea por stderr (fd 2, un solo `write(2)`, buffer fijo) con el marcador `landlock rule not applied`, nombrando ruta y errno, y sale con `exit_group(125)`. Cobertura de `FS_EXECUTE`: `resolveRealPath()` (O_PATH + `readlink("/proc/self/fd/N")`, con fallback a la ruta declarada si no hay `/proc`) y `addToolExecuteRule()` que adjunta **READ|EXECUTE** sobre la ruta real del binario de `argv[0]` (READ es obligatorio: el kernel abre el binario con `FMODE_EXEC` ⊃ `FMODE_READ`).
+
+**L8** (2026-11-21) — **RED del worker** (antes de implementar): `1/3 T-1 ... FAIL (TestExpectedEqual)` · `2/3 T-2 ... expected 0, found 127` · `3/3 T-3 ... /tmp/…/other/tool: Permission denied` → `1 passed; 0 skipped; 2 failed` (exit 1). **GREEN**: `1/6 … 6/6 … All 6 tests passed` · `zig build test-embedded` → **All 226 tests passed** · `zig build test` exit 0 · `zig build check` limpio. Ficheros: `src/sandbox_profile.zig` +334/−29 · `src/sandbox.zig` +134/−11 · `src/sandbox_linux.zig` +16/−2 · `src/runtime.zig` +8/−5 · `tests/sandbox_fail_closed.zig` nuevo (528 lineas, 6 tests).
+
+**L9** (2026-11-21) — **Desviacion de S1 que el padre ACEPTA** (con el motivo del worker, que es correcto): una ruta declarada **inexistente** es `absent`, no fallo, **solo si la regla se marca `optional = true`** (campo nuevo en `PathRule`). Motivo: los perfiles declaran 4 candidatos de loader por distro y en Arch 3 de los 4 no existen → tratar ENOENT como fatal abortaria **cada** tool sandboxeado en **cada** host y el CI seguiria rojo. Todo lo demas (EACCES/ENOTDIR/EMFILE/EINVAL…) → **125**. El mecanismo del caso `absent` queda **reportado** en el `ApplyReport`, no silencioso.
+
+**L10** (2026-11-21) — **PAUSA de la sesion.** Estado: T-1/T-2/T-3 implementadas y verdes; **falta T-4** (cablear `tests/sandbox_fail_closed.zig` en `build.zig` con un import `sandbox` → `lib_mod`, la receta en `justfile` y la fila en la tabla de `AGENTS.md`) y **T-5** (volcado final al Log + commit de cierre). El test nuevo **no corre en el CI hasta que se cablee**. Memoria de traspaso: observacion Engram **#4331** (proyecto `zargeant`, topic `odd/sandbox-landlock-fail-closed`). Respaldo del WIP: `/tmp/wip-sandbox-fail-closed/` (`wip.patch` + los dos ficheros nuevos). NO se corrio el review nativo RDD de este slice, NO se corrio el **verificador independiente** (obligatorio: la Spec nombra item 2) y NO se corrio `just ci` en el runner: la causa real del fallo del runner sigue sin determinarse, pero con S1+S2 el proximo run **dira** que regla falla y con que errno. Retomar: (1) leer el RED/GREEN del worker, (2) T-4, (3) gate AGENTS.md §10 completo, (4) review nativo RDD del slice, (5) verificador independiente, (6) commit + push + PR.

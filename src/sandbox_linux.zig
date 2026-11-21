@@ -167,7 +167,21 @@ pub const Landlock = struct {
     /// a regular file the rule only carries FS_EXECUTE (the kernel rejects
     /// any other right on a file rule) — which is exactly what the ELF
     /// interpreter needs.
+    ///
+    /// The errno-carrying variant (`addPathBeneathRuleErrno`) is what the
+    /// profile applier uses: a rule that cannot be attached must be
+    /// REPORTED with the reason (S2), not swallowed.
     pub fn addPathBeneathRule(ruleset_fd: i32, parent_fd: i32, allowed_access: u64) LandlockError!void {
+        const errno = addPathBeneathRuleErrno(ruleset_fd, parent_fd, allowed_access);
+        if (errno == 0) return;
+        if (errno == @backingInt(std.os.linux.E.NOSYS)) return error.Unsupported;
+        return error.AddRuleFailed;
+    }
+
+    /// Add a path-beneath rule, returning the raw errno on failure (0 on
+    /// success). The errno is DATA the caller needs to report WHICH rule
+    /// failed and WHY — the fail-closed diagnostic of S2.
+    pub fn addPathBeneathRuleErrno(ruleset_fd: i32, parent_fd: i32, allowed_access: u64) u32 {
         const attr = path_beneath_attr{
             .allowed_access = allowed_access,
             .parent_fd = @as(u64, @bitCast(@as(i64, @intCast(parent_fd)))),
@@ -179,8 +193,8 @@ pub const Landlock = struct {
             @intFromPtr(&attr),
             0,
         );
-        if (rc == @as(usize, @bitCast(@as(isize, -38)))) return error.Unsupported;
-        if (rc != 0) return error.AddRuleFailed;
+        if (rc == 0) return 0;
+        return @backingInt(std.os.linux.errno(rc));
     }
 
     /// Restrict the calling thread to the ruleset identified by `ruleset_fd`.
