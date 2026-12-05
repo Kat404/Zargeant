@@ -679,6 +679,9 @@ pub const TOOLS_PROFILE = sandbox_profile.Profile{
         316, // renameat2
         321, // bpf
         323, // userfaultfd
+        425, // io_uring_setup
+        426, // io_uring_enter
+        427, // io_uring_register
     },
     .allowed_net_endpoints = &[_]sandbox_profile.NetEndpoint{},
 };

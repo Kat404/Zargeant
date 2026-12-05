@@ -53,6 +53,9 @@ pub const sandbox_profile = @import("sandbox_profile.zig");
 /// (/usr/include/asm/unistd_64.h, cross-checked with `ausyscall --dump`):
 ///   - a real syscall that is not blacklisted stays;
 ///   - a blacklisted syscall is REMOVED here and denied by the profile;
+///     io_uring (425/426/427) is blacklisted as well: seccomp cannot filter
+///     the individual operations an `io_uring_enter` submits, so allowing it
+///     defeats the filter it is supposed to enforce;
 ///   - an ABI hole (no syscall with that number) is REMOVED: it grants
 ///     nothing today and a future kernel could assign a dangerous syscall to
 ///     that number, so removing it is the fail-closed direction.
@@ -88,9 +91,9 @@ const startup_allow_syscalls = [_]u32{
     296, 297, 299, 300, 301, 302, 303, 305, 306, 307, 308, 309,
     312, 313, 314, 315, 316, 317, 318, 319, 320, 322, 324, 325,
     326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 424,
-    425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436,
-    437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448,
-    449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460,
+    428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439,
+    440, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451,
+    452, 453, 454, 455, 456, 457, 458, 459, 460,
 };
 
 const default_profile = sandbox_profile.default();

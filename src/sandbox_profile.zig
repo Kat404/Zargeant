@@ -133,6 +133,9 @@ const default_deny_syscalls = [_]u32{
     311, // process_vm_writev
     321, // bpf
     323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
 };
 
 /// Default network egress endpoints. v1: HTTPS to MiniMax only.
@@ -467,6 +470,9 @@ test "Profile.default() deny-list maps to the x86_64 syscall ABI" {
         .{ .nr = 311, .name = .process_vm_writev },
         .{ .nr = 321, .name = .bpf },
         .{ .nr = 323, .name = .userfaultfd },
+        .{ .nr = 425, .name = .io_uring_setup },
+        .{ .nr = 426, .name = .io_uring_enter },
+        .{ .nr = 427, .name = .io_uring_register },
     };
     const denied = sandbox_profile.default().denied_syscalls;
     try testing.expectEqual(expected.len, denied.len);

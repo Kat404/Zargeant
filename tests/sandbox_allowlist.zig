@@ -52,6 +52,11 @@ const blacklist = [_]Blacklisted{
     .{ .nr = 298, .name = .perf_event_open },
     .{ .nr = 323, .name = .userfaultfd },
     .{ .nr = 246, .name = .kexec_load },
+    // io_uring: seccomp cannot filter the operations an io_uring_enter
+    // submits, so allowing it defeats the filter.
+    .{ .nr = 425, .name = .io_uring_setup },
+    .{ .nr = 426, .name = .io_uring_enter },
+    .{ .nr = 427, .name = .io_uring_register },
 };
 
 /// Every syscall number the x86_64 ABI assigns. A number outside this set is
