@@ -115,7 +115,7 @@ test-cancel-path:
 test-sandbox-order:
     zig build test-sandbox-order --summary all
 
-# Run tests/sandbox_fail_closed.zig (6 tests, sandbox fail-closed guards S1..S5)
+# Run tests/sandbox_fail_closed.zig (14 tests, sandbox fail-closed guards S1..S5)
 test-sandbox-fail-closed:
     zig build test-sandbox-fail-closed --summary all
 

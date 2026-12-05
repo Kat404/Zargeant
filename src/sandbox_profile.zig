@@ -359,14 +359,6 @@ pub fn resolveRealPath(path: []const u8, buf: []u8) ResolveOutcome {
 /// exception, and only when the profile declares it optional: there is no
 /// path to grant, so the effective policy is unchanged.
 ///
-/// A rule could not be applied: the ruleset is useless, so its fd is closed
-/// before the failure is handed back (the caller aborts; a leaked ruleset fd
-/// would survive every failing call).
-fn ruleFailed(ruleset_fd: i32, failure: RuleFailure) ApplyOutcome {
-    _ = std.os.linux.close(ruleset_fd);
-    return .{ .failed = failure };
-}
-
 /// `allocator` is accepted for API symmetry with the public sandbox API
 /// (PR 3); the applier itself does not allocate.
 pub fn buildFromProfile(
@@ -435,6 +427,14 @@ pub fn buildFromProfile(
         .allowed_syscalls = p.allowed_syscalls,
         .denied_syscalls = p.denied_syscalls,
     } };
+}
+
+/// A rule could not be applied: the ruleset is useless, so its fd is closed
+/// before the failure is handed back (the caller aborts; a leaked ruleset fd
+/// would survive every failing call).
+fn ruleFailed(ruleset_fd: i32, failure: RuleFailure) ApplyOutcome {
+    _ = std.os.linux.close(ruleset_fd);
+    return .{ .failed = failure };
 }
 
 /// S3 — grant FS_EXECUTE over the REAL path of the tool binary.
