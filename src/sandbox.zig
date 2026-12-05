@@ -45,474 +45,52 @@ pub const sandbox_profile = @import("sandbox_profile.zig");
 // mount, bpf, perf_event_open, etc. are killed by SIGSYS regardless.
 // =============================================================================
 
-/// Minimal startup allowlist — syscalls a Linux binary needs to actually
-/// start via execve(). Without these, applying Seccomp kills /bin/true
-/// before it can execute. The default profile does NOT include these
-/// because it focuses on tool-side filtering, not process startup.
+/// Startup allowlist for the seccomp filter: the x86_64 syscalls a sandboxed
+/// tool may call, minus the known blacklist and minus every number the ABI
+/// does not assign.
+///
+/// Audited entry by entry against the system ABI table
+/// (/usr/include/asm/unistd_64.h, cross-checked with `ausyscall --dump`):
+///   - a real syscall that is not blacklisted stays;
+///   - a blacklisted syscall is REMOVED here and denied by the profile;
+///   - an ABI hole (no syscall with that number) is REMOVED: it grants
+///     nothing today and a future kernel could assign a dangerous syscall to
+///     that number, so removing it is the fail-closed direction.
+///
+/// Per-entry comments were deleted on purpose: they had drifted into naming
+/// the wrong syscall for the number (310 was labelled `unshare`, 26 was
+/// labelled `ptrace`). tests/sandbox_allowlist.zig pins the result instead.
 const startup_allow_syscalls = [_]u32{
-    // Process startup + dynamic linker.
-    59, // execve
-    257, // openat
-    10, // mprotect
-    11, // munmap
-    25, // mremap
-    158, // arch_prctl
-    273, // set_robust_list
-    218, // set_tid_address
-    39, // getpid
-    186, // gettid
-    110, // getppid
-    102, // getuid
-    107, // geteuid
-    104, // getgid
-    108, // getegid
-    302, // prlimit64
-    13, // rt_sigaction
-    14, // rt_sigprocmask
-    231, // exit_group
-    56, // clone
-    57, // fork
-    58, // vfork
-    33, // dup2
-    32, // dup
-    292, // dup3
-    61, // wait4
-    34, // pause
-    35, // nanosleep
-    72, // fcntl
-    4, // stat
-    5, // fstat
-    6, // lstat
-    21, // access
-    269, // faccessat
-    28, // madvise
-    96, // gettimeofday
-    109, // setpgid
-    17, // pread
-    18, // pwrite
-    20, // writev
-    295, // preadv
-    296, // pwritev
-    78, // getdents
-    217, // getdents64
-    137, // statfs
-    160, // fstatfs
-    22, // pipe
-    293, // pipe2
-    // Wide allow for the rest of x86_64 — every syscall not in deny.
-    // ponytail: SPEC says deny-by-default, but a real Linux binary needs
-    // ~80 syscalls at minimum. Listing them all here vs. enumerating
-    // deny-set is the same outcome with half the bookkeeping.
-    0, // read
-    1, // write
-    2, // open
-    3, // close
-    7, // poll
-    8, // creat
-    9, // mmap
-    12, // brk
-    15, // rt_sigreturn
-    16, // ioctl
-    19, // readv
-    23, // select
-    24, // shutdown (sockets)
-    26, // ptrace  -- NO, denied
-    29, // socket
-    30, // connect
-    31, // accept
-    36, // mbind
-    37, // setpriority
-    38, // getpriority
-    40, // sendfile
-    41, // socket
-    42, // connect
-    43, // accept
-    44, // sendto
-    45, // recvfrom
-    46, // sendmsg
-    47, // recvmsg
-    48, // shutdown
-    49, // bind
-    50, // listen
-    51, // getsockname
-    52, // getpeername
-    53, // socketpair
-    54, // setsockopt
-    55, // getsockopt
-    60, // exit
-    62, // waitid
-    63, // 63 unused
-    64, // 64 unused
-    65, // 65 unused
-    66, // 66 unused
-    67, // 67 unused
-    68, // 68 unused
-    69, // 69 unused
-    70, // 70 unused
-    71, // 71 unused
-    73, // 73 unused (flock)
-    74, // 74 unused
-    75, // 75 unused
-    76, // 76 unused
-    77, // 77 unused
-    79, // 79 unused
-    80, // 80 unused
-    81, // sync
-    82, // 82 unused
-    83, // 83 unused (deprecated)
-    84, // 84 unused
-    85, // 85 unused (creat)
-    86, // 86 unused (link)
-    87, // 87 unused (unlink)
-    88, // 88 unused
-    89, // 89 unused
-    90, // 90 unused (mmap old)
-    91, // munmap
-    92, // 92 unused (truncate)
-    93, // 93 unused (ftruncate)
-    94, // 94 unused (truncate)
-    95, // 95 unused
-    97, // getrlimit
-    98, // getrusage
-    99, // sysinfo
-    100, // times
-    103, // setreuid
-    111, // getpgrp
-    112, // setsid
-    113, // setreuid
-    114, // setregid
-    115, // getgroups
-    116, // setgroups
-    117, // setresuid
-    118, // getresuid
-    119, // setresgid
-    120, // getresgid
-    121, // getpgid
-    122, // setfsuid
-    123, // setfsgid
-    125, // capget
-    124, // getsid
-    126, // 126 unused
-    127, // 127 unused (rt_sigpending)
-    128, // rt_sigtimedwait
-    129, // rt_sigqueueinfo
-    130, // rt_sigsuspend
-    131, // sigaltstack
-    132, // utime
-    133, // mknod
-    134, // uselib
-    136, // 136 unused (ustat)
-    138, // 138 unused
-    139, // sysfs
-    140, // sysfs
-    141, // newfstatat
-    142, // sysfs
-    143, // 143 unused
-    144, // 144 unused
-    145, // 145 unused
-    146, // 146 unused (write)
-    147, // 147 unused
-    148, // 148 unused
-    149, // 149 unused
-    150, // 150 unused
-    151, // 151 unused
-    152, // 152 unused
-    153, // 153 unused
-    154, // 154 unused
-    155, // 155 unused
-    156, // 156 unused
-    157, // 157 unused
-    159, // 159 unused
-    161, // chroot
-    162, // 162 unused
-    163, // getpriority (renamed 37)
-    164, // setpriority (renamed 37)
-    165, // mount  -- NO, denied
-    166, // umount2
-    167, // 167 unused
-    168, // 168 unused
-    169, // reboot  -- NO, denied
-    170, // 170 unused
-    171, // 171 unused
-    172, // 172 unused
-    173, // 173 unused
-    174, // 174 unused
-    175, // init_module  -- NO, denied
-    176, // delete_module
-    177, // 177 unused
-    178, // 178 unused
-    179, // 179 unused
-    180, // 180 unused
-    181, // 181 unused
-    182, // 182 unused
-    183, // 183 unused
-    184, // 184 unused
-    185, // capget
-    186, // gettid
-    187, // readahead
-    188, // 188 unused
-    189, // 189 unused
-    190, // 190 unused
-    191, // getxattr
-    192, // lgetxattr
-    193, // 193 unused
-    194, // 194 unused
-    195, // 195 unused
-    196, // 196 unused
-    197, // 197 unused
-    198, // 198 unused
-    199, // 199 unused
-    200, // 200 unused
-    201, // 201 unused
-    202, // futex
-    203, // 203 unused
-    204, // 204 unused
-    205, // 205 unused
-    206, // 206 unused
-    207, // 207 unused
-    208, // 208 unused
-    209, // 209 unused
-    210, // 210 unused (remap_file_pages)
-    211, // 211 unused
-    212, // 212 unused
-    213, // 213 unused
-    214, // 214 unused (epoll_ctl_old)
-    215, // 215 unused
-    216, // 216 unused
-    219, // restart_syscall
-    220, // 220 unused
-    221, // 221 unused (fadvise64)
-    222, // 222 unused (migrate_pages)
-    223, // 223 unused
-    224, // 224 unused (mbind)
-    225, // 225 unused
-    226, // 226 unused
-    227, // 227 unused
-    228, // clock_gettime
-    229, // clock_getres
-    230, // clock_nanosleep
-    232, // tgkill
-    233, // 233 unused
-    234, // 234 unused
-    235, // 235 unused (tgkill)
-    236, // vhangup
-    237, // 237 unused
-    238, // 238 unused
-    239, // 239 unused
-    240, // 240 unused
-    241, // 241 unused
-    242, // 242 unused
-    243, // 243 unused
-    244, // 244 unused
-    245, // 245 unused
-    246, // kexec_load  -- NO, denied
-    247, // 247 unused
-    248, // 248 unused
-    249, // 249 unused
-    250, // 250 unused
-    251, // 251 unused
-    252, // 252 unused
-    253, // 253 unused
-    254, // 254 unused
-    255, // 255 unused
-    256, // 256 unused
-    258, // 258 unused
-    259, // 259 unused
-    260, // 260 unused (sync_file_range)
-    261, // 261 unused
-    262, // vmsplice
-    263, // 263 unused (move_pages)
-    264, // 264 unused
-    265, // 265 unused
-    266, // tee
-    267, // sync_file_range
-    268, // 268 unused
-    270, // 270 unused
-    271, // 271 unused
-    272, // 272 unused
-    273, // set_robust_list
-    274, // get_robust_list
-    275, // splice
-    276, // tee (alias 266)
-    277, // sync_file_range (alias 267)
-    278, // vmsplice (alias 262)
-    279, // move_pages
-    280, // 280 unused
-    281, // epoll_pwait
-    282, // 282 unused
-    283, // timerfd_create
-    284, // 284 unused
-    285, // 285 unused
-    286, // 286 unused
-    287, // timerfd_settime
-    288, // timerfd_gettime
-    289, // 289 unused
-    290, // 290 unused
-    291, // 291 unused
-    294, // 294 unused
-    297, // 297 unused
-    298, // 298 unused
-    299, // 299 unused
-    300, // 300 unused
-    301, // 301 unused
-    303, // 303 unused
-    304, // open_by_handle_at
-    305, // 305 unused
-    306, // 306 unused
-    307, // 307 unused
-    308, // 308 unused
-    309, // 309 unused
-    310, // unshare  -- NO, denied
-    311, // 311 unused
-    312, // 312 unused
-    313, // 313 unused
-    314, // syncfs
-    315, // 315 unused
-    316, // renameat2
-    317, // 317 unused
-    318, // getrandom
-    319, // memfd_create
-    320, // kexec_file_load
-    321, // 321 unused
-    322, // 322 unused
-    323, // 323 unused
-    324, // 324 unused
-    325, // 325 unused
-    326, // 326 unused
-    327, // preadv2
-    328, // pwritev2
-    329, // 329 unused
-    330, // 330 unused
-    331, // 331 unused
-    332, // 332 unused
-    333, // 333 unused
-    334, // 334 unused
-    335, // 335 unused
-    336, // perf_event_open  -- NO, denied
-    337, // 337 unused
-    338, // 338 unused
-    339, // 339 unused
-    340, // 340 unused
-    341, // 341 unused
-    342, // 342 unused
-    343, // 343 unused
-    344, // 344 unused
-    345, // 345 unused
-    346, // 346 unused
-    347, // 347 unused
-    348, // 348 unused
-    349, // 349 unused
-    350, // 350 unused
-    351, // 351 unused
-    352, // 352 unused
-    353, // 353 unused
-    354, // 354 unused
-    355, // 355 unused
-    356, // 356 unused
-    357, // bpf  -- NO, denied
-    358, // 358 unused
-    359, // 359 unused
-    360, // 360 unused
-    361, // 361 unused
-    362, // 362 unused
-    363, // 363 unused
-    364, // 364 unused
-    365, // 365 unused
-    366, // 366 unused
-    367, // 367 unused
-    368, // 368 unused
-    369, // 369 unused
-    370, // 370 unused
-    371, // 371 unused
-    372, // 372 unused
-    373, // 373 unused
-    374, // userfaultfd  -- NO, denied
-    375, // 375 unused
-    376, // 376 unused
-    377, // 377 unused
-    378, // 378 unused
-    379, // 379 unused
-    380, // 380 unused
-    381, // 381 unused
-    382, // 382 unused
-    383, // 383 unused
-    384, // 384 unused
-    385, // 385 unused
-    386, // 386 unused
-    387, // 387 unused
-    388, // 388 unused
-    389, // 389 unused
-    390, // 390 unused
-    391, // 391 unused
-    392, // 392 unused
-    393, // 393 unused
-    394, // 394 unused
-    395, // 395 unused
-    396, // 396 unused
-    397, // 397 unused
-    398, // 398 unused
-    399, // 399 unused
-    400, // 400 unused
-    401, // 401 unused
-    402, // 402 unused
-    403, // 403 unused
-    404, // 404 unused
-    405, // 405 unused
-    406, // 406 unused
-    407, // 407 unused
-    408, // 408 unused
-    409, // 409 unused
-    410, // 410 unused
-    411, // 411 unused
-    412, // 412 unused
-    413, // 413 unused
-    414, // 414 unused
-    415, // 415 unused
-    416, // 416 unused
-    417, // 417 unused
-    418, // 418 unused
-    419, // 419 unused
-    420, // 420 unused
-    421, // 421 unused
-    422, // 422 unused
-    423, // 423 unused
-    424, // 424 unused
-    425, // 425 unused
-    426, // 426 unused
-    427, // 427 unused
-    428, // 428 unused
-    429, // 429 unused
-    430, // 430 unused
-    431, // 431 unused
-    432, // 432 unused
-    433, // 433 unused
-    434, // 434 unused
-    435, // 435 unused
-    436, // close_range
-    437, // 437 unused
-    438, // 438 unused
-    439, // 439 unused
-    440, // 440 unused
-    441, // 441 unused
-    442, // 442 unused
-    443, // 443 unused
-    444, // landlock_create_ruleset
-    445, // landlock_add_rule
-    446, // landlock_restrict_self
-    447, // 447 unused
-    448, // 448 unused
-    449, // 449 unused
-    450, // 450 unused
-    451, // 451 unused
-    452, // 452 unused
-    453, // 453 unused
-    454, // 454 unused
-    455, // 455 unused
-    456, // 456 unused
-    457, // 457 unused
-    458, // 458 unused
-    459, // 459 unused
-    460, // 460 unused
+    0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,
+    12,  13,  14,  15,  16,  17,  18,  19,  20,  21,  22,  23,
+    24,  25,  26,  28,  29,  30,  31,  32,  33,  34,  35,  36,
+    37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,  48,
+    49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,
+    61,  62,  63,  64,  65,  66,  67,  68,  69,  70,  71,  72,
+    73,  74,  75,  76,  77,  78,  79,  80,  81,  82,  83,  84,
+    85,  86,  87,  88,  89,  90,  91,  92,  93,  94,  95,  96,
+    97,  98,  99,  100, 102, 103, 104, 107, 108, 109, 110, 111,
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
+    124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 136,
+    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
+    149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160,
+    161, 162, 163, 164, 166, 167, 168, 169, 170, 171, 172, 173,
+    174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
+    186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197,
+    198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
+    210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221,
+    222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233,
+    234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
+    247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258,
+    259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270,
+    271, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283,
+    284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295,
+    296, 297, 299, 300, 301, 302, 303, 305, 306, 307, 308, 309,
+    312, 313, 314, 315, 316, 317, 318, 319, 320, 322, 324, 325,
+    326, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 424,
+    425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436,
+    437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448,
+    449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460,
 };
 
 const default_profile = sandbox_profile.default();
@@ -542,7 +120,9 @@ const effective_allow_count = blk: {
     break :blk count;
 };
 
-const effective_allow_syscalls = blk: {
+/// `pub` so tests/sandbox_allowlist.zig asserts the policy the filter really
+/// installs instead of re-deriving it.
+pub const effective_allow_syscalls = blk: {
     @setEvalBranchQuota(100_000);
     var arr: [effective_allow_count]u32 = undefined;
     var i: usize = 0;

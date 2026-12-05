@@ -662,7 +662,24 @@ pub const TOOLS_PROFILE = sandbox_profile.Profile{
     .allowed_syscalls = &[_]u32{
         0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 21, 33, 35, 39, 56, 57, 59, 61, 78, 96, 102, 104, 107, 108, 110, 158, 186, 202, 217, 218, 231, 257, 269, 273, 292, 302, 318,
     },
-    .denied_syscalls = &[_]u32{ 101, 165, 179, 230, 316 },
+    // The known blacklist of issue #65 is denied explicitly: a tool that can
+    // read/write another process's memory or open files by handle is not
+    // isolated. The pre-existing denials below are preserved.
+    .denied_syscalls = &[_]u32{
+        101, // ptrace
+        165, // mount
+        179, // quotactl
+        230, // clock_nanosleep
+        246, // kexec_load
+        272, // unshare
+        298, // perf_event_open
+        304, // open_by_handle_at
+        310, // process_vm_readv
+        311, // process_vm_writev
+        316, // renameat2
+        321, // bpf
+        323, // userfaultfd
+    },
     .allowed_net_endpoints = &[_]sandbox_profile.NetEndpoint{},
 };
 

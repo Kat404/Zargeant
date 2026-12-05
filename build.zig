@@ -412,6 +412,54 @@ pub fn build(b: *std.Build) void {
     sandbox_fail_closed_test_decl.dependOn(&run_sandbox_fail_closed_test.step);
     test_decl.dependOn(&run_sandbox_fail_closed_test.step);
 
+    // test step: tests/sandbox_allowlist.zig (sandbox-effective-allowlist
+    // T-1..T-4 — S1..S5). The effective seccomp allowlist must contain no
+    // blacklisted syscall and no ABI hole, the profile deny-lists must cover
+    // the blacklist explicitly, and a jailed process that attempts
+    // `process_vm_readv` must die with SIGSYS.
+    //
+    // The S2 probe is a real binary (tests/fixtures/process_vm_readv.zig): it
+    // is built here and its emitted path reaches the test through a
+    // `build_options` module (`addOptionPath` creates the transitive step
+    // dependency on the artifact, so the binary always exists before the test
+    // runs).
+    const pvm_fixture_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/fixtures/process_vm_readv.zig"),
+    });
+    const pvm_fixture = b.addExecutable(.{
+        .name = "process-vm-readv-fixture",
+        .root_module = pvm_fixture_mod,
+    });
+    const sandbox_allowlist_opts = b.addOptions();
+    sandbox_allowlist_opts.addOptionPath(
+        "process_vm_readv_fixture",
+        pvm_fixture.getEmittedBin(),
+    );
+    const sandbox_allowlist_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/sandbox_allowlist.zig"),
+        .imports = &.{
+            .{ .name = "sandbox", .module = lib_mod },
+            .{ .name = "runtime", .module = lib_mod },
+            .{ .name = "build_options", .module = sandbox_allowlist_opts.createModule() },
+        },
+    });
+    const sandbox_allowlist_test_step = b.addTest(.{ .root_module = sandbox_allowlist_test_mod });
+    const run_sandbox_allowlist_test = b.addRunArtifact(sandbox_allowlist_test_step);
+    // Same reason as run_test (T-10): exec the test binary directly.
+    run_sandbox_allowlist_test.stdio = .inherit;
+    // The S3 static guard reads `src/sandbox.zig` from the repository root.
+    run_sandbox_allowlist_test.setCwd(b.path("."));
+    const sandbox_allowlist_test_decl = b.step(
+        "test-sandbox-allowlist",
+        "Run tests/sandbox_allowlist.zig (effective allowlist + deny-list guards, S1..S5)",
+    );
+    sandbox_allowlist_test_decl.dependOn(&run_sandbox_allowlist_test.step);
+    test_decl.dependOn(&run_sandbox_allowlist_test.step);
+
     // =========================================================================
     // QA 0 — Static checks: `zig build check`
     //   - `zig fmt --check` for formatting (recursive on src/, tests/, tools/)

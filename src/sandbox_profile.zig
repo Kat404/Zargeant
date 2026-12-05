@@ -110,6 +110,12 @@ const default_allow_syscalls = [_]u32{
 /// The numbers are the x86_64 ABI values and each one is pinned to its
 /// syscall name by the test below: a wrong number denies an innocent
 /// syscall while the syscall the policy names stays allowed.
+///
+/// The known blacklist of issue #65 is covered EXPLICITLY here — a jail that
+/// can read another process's memory (`process_vm_readv`/`process_vm_writev`,
+/// including the Zargeant process that holds the API key) or open files by
+/// handle (`open_by_handle_at`, a classic container-escape primitive) is not
+/// a jail.
 const default_deny_syscalls = [_]u32{
     101, // ptrace
     105, // setuid
@@ -122,6 +128,9 @@ const default_deny_syscalls = [_]u32{
     246, // kexec_load
     272, // unshare
     298, // perf_event_open
+    304, // open_by_handle_at
+    310, // process_vm_readv
+    311, // process_vm_writev
     321, // bpf
     323, // userfaultfd
 };
@@ -453,6 +462,9 @@ test "Profile.default() deny-list maps to the x86_64 syscall ABI" {
         .{ .nr = 246, .name = .kexec_load },
         .{ .nr = 272, .name = .unshare },
         .{ .nr = 298, .name = .perf_event_open },
+        .{ .nr = 304, .name = .open_by_handle_at },
+        .{ .nr = 310, .name = .process_vm_readv },
+        .{ .nr = 311, .name = .process_vm_writev },
         .{ .nr = 321, .name = .bpf },
         .{ .nr = 323, .name = .userfaultfd },
     };
