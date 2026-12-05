@@ -9,10 +9,14 @@
 // Chain (stacked-to-main): PR 1 = sandbox_linux.zig · PR 2 = sandbox_profile.zig ·
 // PR 3 = this file + root.zig wiring.
 //
-// Headless invariant: this module MUST NOT write to stdout or stderr.
-// Logging is the parent's job — sandboxed children lose /tmp write access
-// to paths the parent's logger is bound to, so the parent logs on the
-// child's behalf via waitpid exit status.
+// Headless invariant: this module MUST NOT write to stdout (fd 1) — that is
+// the tool's own output. Logging is otherwise the parent's job: sandboxed
+// children lose /tmp write access to paths the parent's logger is bound to,
+// so the parent logs on the child's behalf via waitpid exit status.
+// The ONE exception is the fail-closed diagnostic: a single line on fd 2,
+// written by `writeDiagnostic` before the child aborts — without it a
+// fail-closed abort would be undiagnosable
+// (odd/tasks/sandbox-landlock-fail-closed.md, S2).
 //
 // ponytail: Seccomp BPF construction requires comptime inputs (PR 1 + PR 2
 // lesson). The runtime profile passed to spawnToolSubprocess controls
@@ -675,20 +679,61 @@ const exit_code_rule_not_applied: u8 = 125;
 /// The marker that identifies the fail-closed diagnostic on stderr.
 const diagnostic_marker = "landlock rule not applied";
 
+/// The single place this module writes to stderr (fd 2): ONE line, one
+/// write(2), no allocation.
+fn writeDiagnostic(line: []const u8) void {
+    _ = std.os.linux.write(2, line.ptr, line.len);
+}
+
 /// Write the fail-closed diagnostic: ONE line on stderr (fd 2), no
 /// allocation, a single write(2). The line names the rule that could not
 /// be applied AND the errno, so the next CI run says WHICH rule failed and
 /// WHY instead of showing a puzzling EACCES (S2).
+///
+/// The line is ALWAYS written: an over-long rule path must not drop the
+/// diagnostic, or a fail-closed abort would be undiagnosable — the exact
+/// puzzle this feature removes. The path is truncated; the errno and the
+/// stage are never dropped.
 fn writeRuleFailure(failure: sandbox_profile.RuleFailure) void {
-    var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "zargeant-sandbox: {s}: path={s} errno={d} ({s}) stage={s}\n", .{
-        diagnostic_marker,
-        failure.path,
-        failure.errno,
-        errnoName(failure.errno),
-        @tagName(failure.stage),
-    }) catch return;
-    _ = std.os.linux.write(2, line.ptr, line.len);
+    const max_path_bytes = 1024;
+    const truncated = failure.path.len > max_path_bytes;
+    const path = if (truncated) failure.path[0..max_path_bytes] else failure.path;
+
+    var buf: [2048]u8 = undefined;
+    // The bound holds by construction: prefix + path (<= 1024) + suffix +
+    // errno + name + stage stays well under 2048 bytes.
+    const line = std.fmt.bufPrint(
+        &buf,
+        "zargeant-sandbox: {s}: path={s}{s} errno={d} ({s}) stage={s}\n",
+        .{
+            diagnostic_marker,
+            path,
+            if (truncated) " (truncated)" else "",
+            failure.errno,
+            errnoName(failure.errno),
+            @tagName(failure.stage),
+        },
+    ) catch unreachable;
+
+    // A newline inside the path would split the diagnostic into two lines.
+    // The path can come from a model-generated argv[0], so neutralize it.
+    for (line[0 .. line.len - 1]) |*c| {
+        if (c.* == '\n') c.* = '?';
+    }
+    writeDiagnostic(line);
+}
+
+/// Write the diagnostic for an applier error (ruleset creation failed, or
+/// the profile declares more rules than the applier tracks): ONE line on
+/// stderr (fd 2), so the legacy exit code 1 is never silent.
+fn writeApplyError(err: sandbox_profile.ApplyError, rule_count: usize) void {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "zargeant-sandbox: landlock ruleset not built: error={s} rules={d}\n",
+        .{ @errorName(err), rule_count },
+    ) catch unreachable;
+    writeDiagnostic(line);
 }
 
 /// The conventional name of a Linux errno ("ENOTDIR", "EACCES", ...).
@@ -708,6 +753,7 @@ fn errnoName(errno: u32) []const u8 {
         24 => "EMFILE",
         36 => "ENAMETOOLONG",
         40 => "ELOOP",
+        42 => "ENOMSG",
         89 => "ENOSYS",
         else => "EUNKNOWN",
     };
@@ -840,9 +886,12 @@ pub const Sandbox = struct {
             // not the declared one — the silent fail-open this feature
             // removes.
             var report: sandbox_profile.ApplyReport = undefined;
-            const outcome = sandbox_profile.buildFromProfile(allocator, profile, &report) catch {
+            const outcome = sandbox_profile.buildFromProfile(allocator, profile, &report) catch |err| {
                 // Legacy code 1: the ruleset itself could not be created
-                // (kernel < 5.13 or landlock_create_ruleset failed).
+                // (kernel < 5.13 or landlock_create_ruleset failed), or the
+                // profile declares more rules than the applier tracks. The
+                // reason is written out so this path is never silent.
+                writeApplyError(err, profile.paths.len);
                 std.os.linux.exit_group(1);
             };
             const applied = switch (outcome) {
@@ -1086,11 +1135,14 @@ test "Sandbox.spawnToolSubprocess parent fd NOT inherited" {
     return;
 }
 
-// 3.7 Headless invariant — this module MUST NOT write to stdout/stderr.
-// Static-analysis guard is future work; placeholder assertion forces the
-// test to exist and makes a no-op PASS visible to the verify phase.
-test "sandbox.zig does not write to stdout or stderr" {
-    try testing.expect(true);
+// 3.7 Headless invariant — never write to the child's stdout (fd 1), and
+// write to stderr (fd 2) only from the fail-closed diagnostics. Static guard
+// over this module's own source; the needles are split so the guard cannot
+// match itself.
+test "sandbox.zig never writes to fd 1 and writes to fd 2 only from the diagnostics" {
+    const source = @embedFile("sandbox.zig");
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "std.os.linux." ++ "write(1,"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "std.os.linux." ++ "write(2,"));
 }
 
 // ===== T-5 / S5 — waitpid status-word regression gate (Zig 0.17 `*i32` status) =====

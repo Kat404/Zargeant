@@ -526,3 +526,466 @@ test "T-3: the profile module reports a failed rule without writing to stdout or
     try testing.expect(std.mem.indexOf(u8, stdout_buf[0..stdout_len], diagnostic_marker) == null);
     try testing.expect(std.mem.indexOf(u8, stderr_buf[0..stderr_len], diagnostic_marker) == null);
 }
+
+// =============================================================================
+// Independent-verifier regression guards (S1..S5) — V-R1..V-R7.
+//
+// Each probe was reproduced against the baseline (7cca3f3) and against the
+// branch tip before being written here; they are the verifier's own probes,
+// not the writer's. Coverage: V-R1 -> S1+S2+S5 · V-R2 -> S1+S4 ·
+// V-R3/V-R4 -> S2 (long paths) · V-R5 -> S1 exit map · V-R6 -> ruleset fd
+// leak · V-R7 -> S3.
+// =============================================================================
+
+/// A path buffer big enough for a PATH_MAX-ish rule path (CPath is 256).
+const VPath = struct {
+    buf: [1200]u8 = undefined,
+    len: usize = 0,
+
+    fn format(self: *VPath, comptime fmt: []const u8, args: anytype) []const u8 {
+        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch unreachable;
+        self.len = s.len;
+        self.buf[s.len] = 0;
+        return s;
+    }
+
+    fn cstr(self: *const VPath) [*:0]const u8 {
+        return @as([*:0]const u8, @ptrCast(self.buf[0 .. self.len + 1].ptr));
+    }
+
+    fn slice(self: *const VPath) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn fileExists(path: [*:0]const u8) bool {
+    const rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (rc >= 0x8000_0000_0000_0000) return false;
+    _ = std.os.linux.close(@as(i32, @intCast(rc)));
+    return true;
+}
+
+const Obs = struct { status: u32, stdout_len: usize };
+
+/// Spawn `argv` under `rules` with the child's stderr (fd 2) redirected to
+/// `stderr_path`, wait for it, and report the status + captured stdout size.
+fn spawnObserved(
+    rules: []const sandbox_profile.PathRule,
+    argv: []const []const u8,
+    stderr_path: *const VPath,
+) !Obs {
+    const raw = std.os.linux.open(
+        stderr_path.cstr(),
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o644,
+    );
+    if (raw >= 0x8000_0000_0000_0000) return error.StderrCaptureFailed;
+    const cap: i32 = @intCast(raw);
+    defer _ = std.os.linux.close(cap);
+    const saved: i32 = @intCast(std.os.linux.dup(2));
+    if (std.os.linux.dup2(cap, 2) >= 0x8000_0000_0000_0000) return error.StderrRedirectFailed;
+    defer {
+        _ = std.os.linux.dup2(saved, 2);
+        _ = std.os.linux.close(saved);
+    }
+
+    var sub = try sandbox.Sandbox.spawnToolSubprocess(
+        testing.allocator,
+        profileOf(rules),
+        argv,
+        &[_][*:0]const u8{},
+        null,
+    );
+    defer sub.deinit();
+    const status = try sub.wait();
+    var obuf: [512]u8 = undefined;
+    const olen = readToEnd(sub.stdout_fd, &obuf);
+    return .{ .status = status, .stdout_len = olen };
+}
+
+/// The whole fail-closed contract in one assertion block: exit 125, empty
+/// stdout, EXACTLY ONE stderr line naming the rule path and the errno, and
+/// the tool never ran (S1 + S2 + S5).
+fn expectFailClosed(
+    root: []const u8,
+    name: []const u8,
+    rules: []const sandbox_profile.PathRule,
+    argv: []const []const u8,
+    marker: *const VPath,
+    want_errno: []const u8,
+) !void {
+    var sp = VPath{};
+    _ = sp.format("{s}/v-{s}.err", .{ root, name });
+    const obs = try spawnObserved(rules, argv, &sp);
+
+    var ebuf: [2048]u8 = undefined;
+    const elen = readFileInto(sp.cstr(), &ebuf);
+    const stderr = ebuf[0..elen];
+
+    try testing.expect(std.os.linux.W.IFEXITED(obs.status));
+    try testing.expectEqual(exit_rule_not_applied, std.os.linux.W.EXITSTATUS(obs.status));
+    try testing.expectEqual(@as(usize, 0), obs.stdout_len);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "\n"));
+    try testing.expect(std.mem.indexOf(u8, stderr, diagnostic_marker) != null);
+    try testing.expect(std.mem.indexOf(u8, stderr, want_errno) != null);
+    try testing.expect(!fileExists(marker.cstr()));
+}
+
+/// The shared fixture set: a regular file (ENOTDIR source), a symlink loop
+/// (ELOOP), a mode-000 directory (EACCES) and a missing path (ENOENT).
+const VFixtures = struct {
+    regular: VPath = .{},
+    loop: VPath = .{},
+    noperm: VPath = .{},
+    missing: VPath = .{},
+
+    fn create(self: *VFixtures, root: []const u8) !void {
+        _ = self.regular.format("{s}/v-regular", .{root});
+        try writeFile(self.regular.cstr(), "not a directory");
+        _ = self.loop.format("{s}/v-loop", .{root});
+        try makeSymLink(self.loop.cstr(), self.loop.cstr());
+        _ = self.noperm.format("{s}/v-noperm", .{root});
+        try makeDir(self.noperm.cstr());
+        try setMode(self.noperm.cstr(), 0o000);
+        _ = self.missing.format("{s}/v-missing", .{root});
+    }
+
+    fn release(self: *VFixtures) void {
+        setMode(self.noperm.cstr(), 0o755) catch {};
+    }
+};
+
+fn markerAndArgv(root: []const u8, name: []const u8, m: *VPath, cmd: *VPath) [3][]const u8 {
+    const marker = m.format("{s}/v-marker-{s}", .{ root, name });
+    _ = cmd.format("echo RAN > {s}", .{marker});
+    return .{ "/bin/sh", "-c", cmd.slice() };
+}
+
+test "V-R1 (S1/S2/S5): every errno class of an unappliable rule aborts with 125 and one line" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    var fx = VFixtures{};
+    try fx.create(root);
+    defer fx.release();
+
+    var p_enotdir = VPath{};
+    const s_enotdir = p_enotdir.format("{s}/v-regular/child", .{root});
+    var p_eloop = VPath{};
+    const s_eloop = p_eloop.format("{s}/v-loop", .{root});
+    var p_eacces = VPath{};
+    const s_eacces = p_eacces.format("{s}/v-noperm/child", .{root});
+    var p_addrule = VPath{};
+    const s_addrule = p_addrule.format("{s}/v-regular", .{root});
+
+    const cases = [_]struct {
+        name: []const u8,
+        path: []const u8,
+        errno: []const u8,
+        access: sandbox_profile.AccessBits,
+    }{
+        // openat failures (stage=open).
+        .{ .name = "enotdir", .path = s_enotdir, .errno = "errno=20", .access = .{ .read = true } },
+        .{ .name = "eloop", .path = s_eloop, .errno = "errno=40", .access = .{ .read = true } },
+        .{ .name = "eacces", .path = s_eacces, .errno = "errno=13", .access = .{ .read = true } },
+        .{ .name = "enoent", .path = fx.missing.slice(), .errno = "errno=2", .access = .{ .read = true } },
+        // landlock_add_rule failure (stage=add_rule): a rule that grants
+        // nothing is rejected by the kernel with ENOMSG.
+        .{ .name = "addrule", .path = s_addrule, .errno = "errno=42", .access = .{} },
+    };
+
+    for (cases) |c| {
+        var rules: [6]sandbox_profile.PathRule = undefined;
+        rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+        for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+        rules[5] = .{ .path = c.path, .access = c.access };
+
+        var m = VPath{};
+        var cmd = VPath{};
+        const argv = markerAndArgv(root, c.name, &m, &cmd);
+        try expectFailClosed(root, c.name, &rules, &argv, &m, c.errno);
+    }
+}
+
+test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to absent" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    var fx = VFixtures{};
+    try fx.create(root);
+    defer fx.release();
+
+    var p_enotdir = VPath{};
+    const s_enotdir = p_enotdir.format("{s}/v-regular/child", .{root});
+    var p_eacces = VPath{};
+    const s_eacces = p_eacces.format("{s}/v-noperm/child", .{root});
+
+    // An OPTIONAL rule that exists but cannot be attached is still fatal.
+    const fatal = [_]struct { name: []const u8, path: []const u8, errno: []const u8 }{
+        .{ .name = "opt-enotdir", .path = s_enotdir, .errno = "errno=20" },
+        .{ .name = "opt-eloop", .path = fx.loop.slice(), .errno = "errno=40" },
+        .{ .name = "opt-eacces", .path = s_eacces, .errno = "errno=13" },
+    };
+    for (fatal) |c| {
+        var rules: [6]sandbox_profile.PathRule = undefined;
+        rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+        for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+        rules[5] = .{ .path = c.path, .access = .{ .read = true }, .optional = true };
+
+        var m = VPath{};
+        var cmd = VPath{};
+        const argv = markerAndArgv(root, c.name, &m, &cmd);
+        try expectFailClosed(root, c.name, &rules, &argv, &m, c.errno);
+    }
+
+    // The ONLY exception: optional + ENOENT. It is reported as `absent` and
+    // the sandbox runs.
+    var rules: [6]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+    rules[5] = .{ .path = fx.missing.slice(), .access = .{ .read = true }, .optional = true };
+
+    var report: sandbox_profile.ApplyReport = undefined;
+    const outcome = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &report);
+    switch (outcome) {
+        .applied => |a| {
+            var ruleset = a;
+            defer ruleset.deinit();
+            try testing.expectEqual(rules.len, report.applied_count + report.absent_count);
+            try testing.expectEqual(@as(usize, 1), report.absent_count);
+            try testing.expectEqual(sandbox_profile.RuleState.absent, report.stateAt(5));
+        },
+        .failed => return error.OptionalEnoentMustNotFail,
+    }
+}
+
+test "V-R3 (S2): a failing rule whose path is 600 bytes long still prints ONE diagnostic line" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    // A NONEXISTENT path of exactly 600 bytes, every component <= 100 bytes
+    // so the errno stays ENOENT (not ENAMETOOLONG). Built in a scratch buffer
+    // first: formatting a buffer into itself aliases.
+    var pad: [700]u8 = undefined;
+    var n: usize = 0;
+    @memcpy(pad[0..root.len], root);
+    n = root.len;
+    pad[n] = '/';
+    n += 1;
+    const chunk: [100]u8 = @splat('z');
+    while (n + 101 <= 600) {
+        @memcpy(pad[n..][0..100], chunk[0..]);
+        n += 100;
+        pad[n] = '/';
+        n += 1;
+    }
+    @memcpy(pad[n..][0 .. 600 - n], chunk[0 .. 600 - n]);
+    n = 600;
+    var long = VPath{};
+    _ = long.format("{s}", .{pad[0..n]});
+    try testing.expectEqual(@as(usize, 600), long.len);
+
+    var rules: [6]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+    rules[5] = .{ .path = long.slice(), .access = .{ .read = true } };
+
+    var m = VPath{};
+    var cmd = VPath{};
+    const argv = markerAndArgv(root, "long-rule", &m, &cmd);
+    try expectFailClosed(root, "long-rule", &rules, &argv, &m, "errno=2");
+}
+
+test "V-R4 (S2): a failing TOOL rule with a long argv[0] still prints ONE diagnostic line" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    // A real deep tree (200 bytes per component) whose leaf is a symlink
+    // loop: the tool rule fails with ELOOP and a ~650-byte path.
+    var deep = VPath{};
+    const c1: [200]u8 = @splat('a');
+    const c2: [200]u8 = @splat('b');
+    const c3: [200]u8 = @splat('c');
+    _ = deep.format("{s}/{s}", .{ root, c1[0..] });
+    try makeDir(deep.cstr());
+    _ = deep.format("{s}/{s}/{s}", .{ root, c1[0..], c2[0..] });
+    try makeDir(deep.cstr());
+    _ = deep.format("{s}/{s}/{s}/{s}", .{ root, c1[0..], c2[0..], c3[0..] });
+    try makeDir(deep.cstr());
+    _ = deep.format("{s}/{s}/{s}/{s}/loop", .{ root, c1[0..], c2[0..], c3[0..] });
+    try makeSymLink(deep.cstr(), deep.cstr());
+
+    var rules: [5]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+
+    var argv = [_][]const u8{deep.slice()};
+    var sp = VPath{};
+    _ = sp.format("{s}/v-long-argv0.err", .{root});
+    const obs = try spawnObserved(&rules, &argv, &sp);
+
+    var ebuf: [2048]u8 = undefined;
+    const elen = readFileInto(sp.cstr(), &ebuf);
+    const stderr = ebuf[0..elen];
+
+    try testing.expect(std.os.linux.W.IFEXITED(obs.status));
+    try testing.expectEqual(exit_rule_not_applied, std.os.linux.W.EXITSTATUS(obs.status));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "\n"));
+    try testing.expect(std.mem.indexOf(u8, stderr, diagnostic_marker) != null);
+    try testing.expect(std.mem.indexOf(u8, stderr, "errno=40") != null);
+}
+
+test "V-R5 (S1): exit 125 is distinguishable from 127 (execve) and from the tool's own code" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    var rules: [5]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+
+    // argv[0] does not exist: the tool rule is `absent`, execve fails -> 127.
+    var gone = VPath{};
+    _ = gone.format("{s}/v-no-such-binary", .{root});
+    var argv_gone = [_][]const u8{gone.slice()};
+    var sp1 = VPath{};
+    _ = sp1.format("{s}/v-map-127.err", .{root});
+    const obs1 = try spawnObserved(&rules, &argv_gone, &sp1);
+    try testing.expect(std.os.linux.W.IFEXITED(obs1.status));
+    try testing.expectEqual(@as(u8, 127), std.os.linux.W.EXITSTATUS(obs1.status));
+
+    // argv[0] is a symlink loop: the tool rule FAILS -> 125 + one line.
+    var loop = VPath{};
+    _ = loop.format("{s}/v-loop", .{root});
+    try makeSymLink(loop.cstr(), loop.cstr());
+    var argv_loop = [_][]const u8{loop.slice()};
+    var sp2 = VPath{};
+    _ = sp2.format("{s}/v-map-125.err", .{root});
+    const obs2 = try spawnObserved(&rules, &argv_loop, &sp2);
+    try testing.expect(std.os.linux.W.IFEXITED(obs2.status));
+    try testing.expectEqual(exit_rule_not_applied, std.os.linux.W.EXITSTATUS(obs2.status));
+    var ebuf: [1024]u8 = undefined;
+    const elen = readFileInto(sp2.cstr(), &ebuf);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ebuf[0..elen], "\n"));
+}
+
+fn countOpenFds() usize {
+    const rc = std.os.linux.open(
+        "/proc/self/fd",
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+        0,
+    );
+    if (rc >= 0x8000_0000_0000_0000) return 0;
+    const fd: i32 = @intCast(rc);
+    defer _ = std.os.linux.close(fd);
+    var buf: [8192]u8 = undefined;
+    var count: usize = 0;
+    while (true) {
+        const n = std.os.linux.syscall3(.getdents64, @as(usize, @intCast(fd)), @intFromPtr(&buf), buf.len);
+        if (n == 0 or n >= 0x8000_0000_0000_0000) break;
+        var off: usize = 0;
+        while (off + 18 <= n) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            if (reclen == 0) break;
+            count += 1;
+            off += reclen;
+        }
+    }
+    return count;
+}
+
+test "V-R6 (S4): a failing buildFromProfile does not leak the Landlock ruleset fd" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    var regular = VPath{};
+    _ = regular.format("{s}/v-regular", .{root});
+    try writeFile(regular.cstr(), "not a directory");
+    var broken = VPath{};
+    const broken_path = broken.format("{s}/v-regular/child", .{root});
+
+    const rules = [_]sandbox_profile.PathRule{
+        .{ .path = root, .access = .{ .read = true, .write = true } },
+        .{ .path = broken_path, .access = .{ .read = true } },
+    };
+
+    // Warm up so one-off fds (the report, the /proc dir fd) do not count.
+    var warm: sandbox_profile.ApplyReport = undefined;
+    const first = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &warm);
+    switch (first) {
+        .applied => |a| {
+            var r = a;
+            r.deinit();
+        },
+        .failed => {},
+    }
+
+    const before = countOpenFds();
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        var report: sandbox_profile.ApplyReport = undefined;
+        const outcome = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &report);
+        switch (outcome) {
+            .applied => |a| {
+                var r = a;
+                r.deinit();
+            },
+            .failed => {},
+        }
+    }
+    const after = countOpenFds();
+    try testing.expectEqual(before, after);
+}
+
+test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE directory runs" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    var out = VPath{};
+    _ = out.format("{s}/v-out", .{root});
+    try makeDir(out.cstr());
+    var tool = VPath{};
+    _ = tool.format("{s}/v-out/tool", .{root});
+    try copyExecutable("/bin/sh", tool.cstr());
+    var link = VPath{};
+    const link_path = link.format("{s}/v-link-tool", .{root});
+    try makeSymLink(tool.cstr(), link.cstr());
+
+    // The declared policy grants NO execute on the tool's directory.
+    var rules: [5]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+
+    var m = VPath{};
+    var cmd = VPath{};
+    const marker = m.format("{s}/v-marker-symlink", .{root});
+    _ = cmd.format("echo RAN > {s}", .{marker});
+    var argv = [_][]const u8{ link_path, "-c", cmd.slice() };
+
+    var sp = VPath{};
+    _ = sp.format("{s}/v-symlink.err", .{root});
+    const obs = try spawnObserved(&rules, &argv, &sp);
+    try testing.expect(std.os.linux.W.IFEXITED(obs.status));
+    try testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(obs.status));
+    try testing.expect(fileExists(m.cstr()));
+}

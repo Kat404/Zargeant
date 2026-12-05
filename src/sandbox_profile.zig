@@ -359,6 +359,14 @@ pub fn resolveRealPath(path: []const u8, buf: []u8) ResolveOutcome {
 /// exception, and only when the profile declares it optional: there is no
 /// path to grant, so the effective policy is unchanged.
 ///
+/// A rule could not be applied: the ruleset is useless, so its fd is closed
+/// before the failure is handed back (the caller aborts; a leaked ruleset fd
+/// would survive every failing call).
+fn ruleFailed(ruleset_fd: i32, failure: RuleFailure) ApplyOutcome {
+    _ = std.os.linux.close(ruleset_fd);
+    return .{ .failed = failure };
+}
+
 /// `allocator` is accepted for API symmetry with the public sandbox API
 /// (PR 3); the applier itself does not allocate.
 pub fn buildFromProfile(
@@ -396,7 +404,7 @@ pub fn buildFromProfile(
                     report.absent_count += 1;
                     continue;
                 }
-                return .{ .failed = .{ .path = rule.path, .errno = errno, .stage = .open } };
+                return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .open });
             },
         };
 
@@ -404,7 +412,7 @@ pub fn buildFromProfile(
         const fd = switch (opened) {
             .fd => |f| f,
             .failed => |errno| {
-                return .{ .failed = .{ .path = rule.path, .errno = errno, .stage = .open } };
+                return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .open });
             },
         };
         defer _ = std.os.linux.close(fd);
@@ -415,7 +423,7 @@ pub fn buildFromProfile(
             accessBitsFor(rule.access),
         );
         if (errno != 0) {
-            return .{ .failed = .{ .path = rule.path, .errno = errno, .stage = .add_rule } };
+            return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .add_rule });
         }
 
         report.states[i] = .applied;
