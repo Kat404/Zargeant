@@ -715,10 +715,11 @@ fn writeRuleFailure(failure: sandbox_profile.RuleFailure) void {
         },
     ) catch unreachable;
 
-    // A newline inside the path would split the diagnostic into two lines.
-    // The path can come from a model-generated argv[0], so neutralize it.
+    // A newline or carriage return inside the path would split (or visually
+    // overwrite) the diagnostic line. The path can come from a model-generated
+    // argv[0], so neutralize both.
     for (line[0 .. line.len - 1]) |*c| {
-        if (c.* == '\n') c.* = '?';
+        if (c.* == '\n' or c.* == '\r') c.* = '?';
     }
     writeDiagnostic(line);
 }

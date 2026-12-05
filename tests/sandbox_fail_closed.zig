@@ -954,6 +954,29 @@ test "V-R6 (S4): a failing buildFromProfile does not leak the Landlock ruleset f
     try testing.expectEqual(before, after);
 }
 
+test "V-R8 (S2): a rule path with newline and carriage-return bytes still yields ONE line" {
+    sandbox.Sandbox.checkKernelSupport() catch return;
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    // A nonexistent path whose components contain \n and \r: the rule cannot
+    // be applied (ENOENT) and the diagnostic must stay exactly ONE line.
+    var nl = VPath{};
+    const nl_path = nl.format("{s}/v-nl\na\rb", .{root});
+
+    var rules: [6]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+    rules[5] = .{ .path = nl_path, .access = .{ .read = true } };
+
+    var m = VPath{};
+    var cmd = VPath{};
+    const argv = markerAndArgv(root, "nl", &m, &cmd);
+    try expectFailClosed(root, "nl", &rules, &argv, &m, "errno=2");
+}
+
 test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE directory runs" {
     sandbox.Sandbox.checkKernelSupport() catch return;
     var scratch = Scratch{};
