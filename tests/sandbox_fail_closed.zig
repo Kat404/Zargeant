@@ -656,6 +656,26 @@ fn expectFailClosed(
     try testing.expect(!fileExists(marker.cstr()));
 }
 
+/// The effective capability mask of a /proc/self/status block, or null when
+/// the block has no CapEff line (or its value does not parse). Only the
+/// CapEff LINE is parsed: the lines that follow it (CapBnd:, CapAmb:) are
+/// not part of the value.
+fn capEffMask(status: []const u8) ?u64 {
+    const start = std.mem.indexOf(u8, status, "CapEff:") orelse return null;
+    const rest = status[start + "CapEff:".len ..];
+    const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const hex = std.mem.trim(u8, rest[0..line_end], " \t\r");
+    return std.fmt.parseInt(u64, hex, 16) catch null;
+}
+
+/// True when the capability mask lets the process bypass file permission
+/// checks: CAP_DAC_OVERRIDE (bit 1) or CAP_DAC_READ_SEARCH (bit 2).
+fn dacBypassMask(cap_eff: u64) bool {
+    const cap_dac_override: u64 = 1 << 1;
+    const cap_dac_read_search: u64 = 1 << 2;
+    return (cap_eff & (cap_dac_override | cap_dac_read_search)) != 0;
+}
+
 /// True when the process can bypass file permission checks (CAP_DAC_OVERRIDE
 /// or CAP_DAC_READ_SEARCH). Then a mode-000 directory does not block
 /// traversal and the EACCES fixture yields ENOENT instead, so the EACCES
@@ -667,13 +687,8 @@ fn dacBypassEffective() bool {
     defer _ = std.os.linux.close(fd);
     var buf: [4096]u8 = undefined;
     const n = readToEnd(fd, &buf);
-    const status = buf[0..n];
-    const start = std.mem.indexOf(u8, status, "CapEff:") orelse return false;
-    const hex = std.mem.trim(u8, status[start + "CapEff:".len ..], " \t\r\n");
-    const cap_eff = std.fmt.parseInt(u64, hex, 16) catch return false;
-    const cap_dac_override: u64 = 1 << 1;
-    const cap_dac_read_search: u64 = 1 << 2;
-    return (cap_eff & (cap_dac_override | cap_dac_read_search)) != 0;
+    const cap_eff = capEffMask(buf[0..n]) orelse return false;
+    return dacBypassMask(cap_eff);
 }
 
 /// The shared fixture set: a regular file (ENOTDIR source), a symlink loop
@@ -1028,6 +1043,30 @@ test "V-R8 (S2): a rule path with newline and carriage-return bytes still yields
     var cmd = VPath{};
     const argv = markerAndArgv(root, "nl", &m, &cmd);
     try expectFailClosed(root, "nl", &rules, &argv, &m, "errno=2");
+}
+
+test "V-R9: the DAC-bypass detection parses only the CapEff line" {
+    // The lines AFTER CapEff are not part of the value: parsing the whole
+    // suffix fails, and then the EACCES cases would not be skipped on a
+    // privileged run — exactly where the fixture cannot produce EACCES.
+    const block =
+        "Name:\tzargeant\n" ++
+        "CapInh:\t0000000000000000\n" ++
+        "CapPrm:\t0000000000000000\n" ++
+        "CapEff:\t0000000000000006\n" ++
+        "CapBnd:\t00000000ffffffdf\n" ++
+        "CapAmb:\t0000000000000000\n";
+
+    const mask = capEffMask(block) orelse return error.CapEffNotFound;
+    try testing.expectEqual(@as(u64, 0x6), mask);
+    // CAP_DAC_OVERRIDE (bit 1) or CAP_DAC_READ_SEARCH (bit 2).
+    try testing.expect(dacBypassMask(mask));
+    try testing.expect(dacBypassMask(0x2));
+    try testing.expect(dacBypassMask(0x4));
+    try testing.expect(!dacBypassMask(0x0));
+    try testing.expect(!dacBypassMask(0x40));
+    // A block without a CapEff line yields no mask.
+    try testing.expect(capEffMask("Name:\tzargeant\n") == null);
 }
 
 test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE directory runs" {
