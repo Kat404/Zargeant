@@ -141,5 +141,42 @@ Verbatim del usuario: *"Efecto: CI de main vuelve a verde"*.
 
 **L23** (2026-12-04) — **Follow-ups abiertos que deja el review (no bloqueantes, trabajo aparte)**: `R1-diagnostic-control-bytes` y `R3-5` (bytes de control distintos de `\n`/`\r` llegan a la terminal: secuencias de escape) · `R1-fail-closed-signal-forgeable` y `R4-4` (el codigo 125 y el marcador son forjables por la propia tool; sin senal legible por la maquina en el padre) · `R3-1` (`openPath` sin retry: EINTR aborta con 125 y `errnoName` no conoce el errno 4) · `R3-2` (el limite de 64 reglas no tiene test de frontera) · `R3-3` (`countOpenFds` pasa en vacio sin procfs) · `R3-4` (las fixtures asumen no-root y `/tmp` ejecutable) · `R3-7`/`R2-8` (los guards estaticos son fragiles: cuentan literales) · `R2-3` (tabla `errnoName` parcial) · `R2-5`/`R3-8` (semantica de `ApplyReport` en el camino `.failed`) · `R4-1` (el resultado del `write(2)` se descarta) · `R4-2`/`R4-3` (el fallo estructurado y el reporte se descartan en ambos callers) · `R2-6` (fallbacks silenciosos de `resolveRealPath`) · `R2-7` (secuencia de aplicacion de regla duplicada) · `R2-10` (wrapper duplicado en `sandbox_linux.zig`) · `R2-11` (dos helpers de path casi identicos en el test).
 
+**L24** (2026-12-04) — **DIAGNOSTICO DEL FALLO RESTANTE DEL CI (runner `ubuntu-latest`), medido en el runner.** El PR #104 bajo de **3 fallos a 1**: los dos tests de `runtime` (spawn de tools) ya pasan gracias a S3 (regla propia sobre la ruta real de `argv[0]`). El que queda es `sandbox.test.Sandbox.spawnToolSubprocess child /etc/shadow EACCES` → `/bin/sh: 1: exec: cat: Permission denied` (esperaba 1, obtuvo 126). El diagnostico fail-closed **no aparece** en el log ⇒ ninguna regla fallo al aplicarse: el hijo SI llego a ejecutar el shell.
+
+Evidencia medida en el runner (PR draft #105, ya cerrado; rama remota y worktree eliminados; logs en el run 47611083643):
+
+| invocacion dentro del sandbox | resultado |
+|---|---|
+| `exec cat /etc/shadow` | exit 126 (EACCES) |
+| `exec /usr/bin/cat /etc/shadow` | exit 126 (EACCES) |
+| `exec /bin/cat /etc/shadow` | exit 126 (EACCES) |
+| `exec /usr/bin/true` | **exit 0** |
+| `exec /bin/true` | **exit 0** |
+| `exec /usr/bin/dash -c true` | **exit 0** |
+| `command -v cat` → `/usr/bin/cat`; `command -v ls` → `/usr/bin/ls` | existen y estan en el PATH |
+
+Rutas canonicas vistas por el padre en el runner:
+
+| ruta declarada | canonica en el runner | dentro del arbol concedido |
+|---|---|---|
+| `/usr/bin/cat` | **`/usr/lib/cargo/bin/coreutils/cat`** | **NO** |
+| `/usr/bin/ls` | **`/usr/lib/cargo/bin/coreutils/ls`** | **NO** |
+| `/usr/bin/true` | `/usr/bin/gnutrue` | si |
+| `/usr/bin/sh` | `/usr/bin/dash` | si |
+| `/bin` | `/usr/bin` | si |
+
+**CAUSA RAIZ**: la imagen del runner tiene `/usr/bin/cat` y `/usr/bin/ls` como **symlinks a los coreutils de Rust** (`/usr/lib/cargo/bin/coreutils/`), que estan **fuera** del arbol que el perfil concede. Las reglas de Landlock se aplican al **inode final** de la ruta resuelta: la regla de directorio sobre `/usr/bin` (READ|EXECUTE) cubre `/usr/bin/true` y `/usr/bin/dash`, pero **no** el inode al que apunta `/usr/bin/cat`. Por eso `cat` y `ls` reciben EACCES y `true`/`dash`/`sh` no. No es un fallo del fail-closed: es la semantica inode-based de Landlock (la misma que S3 aplica al binario de la tool).
+
+**Consecuencia de producto (mas grave que el test)**: en una imagen con ese layout, cualquier tool que el agente ejecute (`cat`, `ls`, `grep`...) queda **negada** dentro del sandbox, porque la shell resuelve el comando por PATH a un symlink fuera del arbol concedido. El sandbox no puede depender del layout de la distro (S3).
+
+**Opciones (decision del usuario PENDIENTE, nada implementado hoy)**:
+(a) **Politica**: anadir al perfil las rutas reales donde la imagen guarda los coreutils (regla `optional`) → arregla ese runner, fragil ante otra imagen.
+(b) **Test independiente del layout**: que el test mida "el hijo NO puede leer /etc/shadow" con un mecanismo que no dependa de donde vive `cat`, y documentar la limitacion inode-based.
+(c) **Estructural**: resolver en el aplicador las rutas reales de los binarios que la shell resolvera por PATH (p. ej. conceder EXECUTE sobre la ruta real de cada binario del PATH del host) → cubre el caso general, con coste de resolucion.
+(d) Combinaciones de (a), (b) y (c).
+
+**L25** (2026-12-04) — **Estado del PR #104**: abierto, `MERGEABLE`, con la desviacion de tamano explicada (1801 lineas) y la desviacion de AC documentadas. `just verify` exit 0 (3 modos). El CI del runner queda en **1 fallo**, ya diagnosticado en L24. El worktree de diagnostico y la rama `diag/runner-cat-exec` fueron eliminados; la rama `feat/sandbox-landlock-fail-closed` local y remota quedan sin el diagnostico.
+
+
 
 
