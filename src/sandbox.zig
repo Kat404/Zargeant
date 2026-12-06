@@ -255,17 +255,76 @@ pub const SandboxApplyError = error{
 };
 
 /// Exit code reserved for "a declared Landlock rule could not be applied".
-/// Full map: 1 = buildFromProfile legacy · 123 = seccomp · 124 =
-/// landlock_restrict_self · 125 = rule not applied · 126 = NNP · 127 = execve.
+/// Full map of the child's SETUP codes: 1 = buildFromProfile legacy ·
+/// 123 = seccomp · 124 = landlock_restrict_self · 125 = rule not applied ·
+/// 126 = NNP · 127 = execve. Those codes are distinct from EACH OTHER;
+/// they are NOT distinct from the tool's own exit code — a tool that
+/// exits 125 is indistinguishable from the setup failure (the parent
+/// only sees a nonzero exit).
 const exit_code_rule_not_applied: u8 = 125;
+
+/// Exit code reserved for "the exec could not be performed": execve
+/// failed, or the arguments could not be passed to it (too long, or
+/// carrying an embedded NUL). The tool never runs.
+const exit_code_exec_failed: u8 = 127;
 
 /// The marker that identifies the fail-closed diagnostic on stderr.
 const diagnostic_marker = "landlock rule not applied";
 
-/// The single place this module writes to stderr (fd 2): ONE line, one
-/// write(2), no allocation.
+/// Maximum write(2) attempts for ONE diagnostic line. EINTR is retried
+/// and a short count resumes at the offset; the loop is bounded so a
+/// broken stderr can never spin.
+const max_diagnostic_write_attempts: usize = 8;
+
+/// Maximum number of argv entries the spawn path forwards to execve (the
+/// pointer array holds one more slot for the NULL terminator).
+const max_argv_entries: usize = 15;
+
+/// Maximum length of ONE argv entry, terminator included. PATH_MAX is the
+/// natural bound: a path argument cannot be longer, and the copies live
+/// in a fixed-size buffer (no allocation in the spawn path).
+const max_arg_len: usize = 4096;
+
+/// The single place this module writes to stderr (fd 2): ONE line, no
+/// allocation.
+///
+/// The write is retried instead of being fired once: EINTR (a signal
+/// arrived) is retried and a short count resumes at the offset. The
+/// loop is bounded (8 attempts) and stops on any other error. The errno
+/// and the stage sit at the END of the line, so a line cut short loses
+/// exactly the part the operator needs.
+///
+/// ponytail: the final return value is discarded on purpose — a
+/// diagnostic that cannot be written must not become a second failure
+/// path: the child still aborts with 125, which is the signal the
+/// parent acts on (AGENTS.md §6: an ignored error needs this comment).
 fn writeDiagnostic(line: []const u8) void {
-    _ = std.os.linux.write(2, line.ptr, line.len);
+    var offset: usize = 0;
+    var attempts: usize = 0;
+    while (offset < line.len and attempts < max_diagnostic_write_attempts) : (attempts += 1) {
+        const rc = std.os.linux.write(2, line.ptr + offset, line.len - offset);
+        if (rc >= 0x8000_0000_0000_0000) {
+            // A raw syscall return encodes -errno as a huge usize.
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            break;
+        }
+        if (rc == 0) break; // no progress: stop instead of spinning
+        offset += rc;
+    }
+}
+
+/// The diagnostic for an argument that cannot be passed to execve. The
+/// exec cannot be performed, so the child aborts with the execve code
+/// instead of running a tool with a mangled argv.
+fn writeArgvFailure(index: usize, len: usize, reason: []const u8) void {
+    var buf: [160]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "zargeant-sandbox: argv[{d}] rejected: {s} (len={d})\n",
+        .{ index, reason, len },
+    ) catch unreachable;
+    writeDiagnostic(line);
 }
 
 /// Write the fail-closed diagnostic: ONE line on stderr (fd 2), no
@@ -358,6 +417,21 @@ pub const Sandbox = struct {
     /// enforce the sandbox (Landlock + a working seccomp filter install).
     pub fn canEnforceSandbox() bool {
         return sandbox_linux.canEnforceSandbox();
+    }
+
+    /// Gate: true when this process can create a Landlock ruleset. The
+    /// kernel-version check is NOT enough: a container can run a 5.13+
+    /// kernel and still refuse landlock_create_ruleset. The probe makes
+    /// the very syscall the applier makes (create + close) and asks for
+    /// nothing else — a test that only needs a ruleset must not be
+    /// skipped because seccomp cannot be installed.
+    pub fn canCreateLandlockRuleset() bool {
+        const access_bits = sandbox_linux.LANDLOCK.ACCESS.FS_WRITE |
+            sandbox_linux.LANDLOCK.ACCESS.FS_READ |
+            sandbox_linux.LANDLOCK.ACCESS.FS_EXEC;
+        const fd = sandbox_linux.Landlock.createRuleset(access_bits) catch return false;
+        _ = std.os.linux.close(fd);
+        return true;
     }
     /// Apply Landlock to the CURRENT process. Seccomp is intentionally
     /// NOT applied here — applying Seccomp would kill the caller (the test
@@ -488,20 +562,49 @@ pub const Sandbox = struct {
                 },
             };
 
-            // 1b. S3: the tool binary itself must be executable, even when
+            // 1b. S3 + execve: every argument is copied into a
+            //     NUL-terminated buffer BEFORE its first use. `execve`
+            //     reads argv[i] as a C string, and a runtime-produced
+            //     token (runtime.parse_argv's allocator.dupe) has NO
+            //     sentinel: the byte after the token is whatever the
+            //     allocator left there, so the exec name could be
+            //     "/bin/truex" while the rule covers "/bin/true". ONE
+            //     copy, TWO uses: the execute rule and the exec.
+            var arg_bufs: [max_argv_entries][max_arg_len]u8 = undefined;
+            var arg_ptrs: [max_argv_entries][*:0]const u8 = undefined;
+            const arg_count = @min(argv.len, max_argv_entries);
+            for (argv[0..arg_count], 0..) |arg, i| {
+                if (arg.len >= max_arg_len) {
+                    writeArgvFailure(i, arg.len, "longer than PATH_MAX");
+                    std.os.linux.exit_group(exit_code_exec_failed);
+                }
+                if (std.mem.indexOfScalar(u8, arg, 0) != null) {
+                    writeArgvFailure(i, arg.len, "embedded NUL byte");
+                    std.os.linux.exit_group(exit_code_exec_failed);
+                }
+                @memcpy(arg_bufs[i][0..arg.len], arg);
+                arg_bufs[i][arg.len] = 0;
+                arg_ptrs[i] = @as([*:0]const u8, @ptrCast(arg_bufs[i][0 .. arg.len + 1].ptr));
+            }
+            if (arg_count == 0) {
+                // No program to exec: the exec cannot be performed.
+                writeArgvFailure(0, 0, "no program");
+                std.os.linux.exit_group(exit_code_exec_failed);
+            }
+
+            // 1c. S3: the tool binary itself must be executable, even when
             //     the distro exposes it through a symlink or keeps it outside
             //     the declared EXECUTE directories. The rule is attached to
             //     the RESOLVED path of the binary (Landlock attaches a rule
             //     to the final inode, so the rule covers the access through
-            //     the symlink).
-            if (argv.len > 0) {
-                switch (sandbox_profile.addToolExecuteRule(applied.landlock_fd, argv[0])) {
-                    .applied, .absent => {},
-                    .failed => |failure| {
-                        writeRuleFailure(failure);
-                        std.os.linux.exit_group(exit_code_rule_not_applied);
-                    },
-                }
+            //     the symlink). The path is the SAME NUL-terminated copy
+            //     execve will use.
+            switch (sandbox_profile.addToolExecuteRule(applied.landlock_fd, arg_bufs[0][0..argv[0].len])) {
+                .applied, .absent => {},
+                .failed => |failure| {
+                    writeRuleFailure(failure);
+                    std.os.linux.exit_group(exit_code_rule_not_applied);
+                },
             }
 
             // 1. PR_SET_NO_NEW_PRIVS FIRST — without it, restrictSelf returns
@@ -543,13 +646,13 @@ pub const Sandbox = struct {
             };
 
             // Build argv for execve: [*:null]const ?[*:0]const u8.
-            // Each element must be null-terminated. Zig string literals are.
-            var argv_buf: [16]?[*:0]const u8 = undefined;
-            const argv_len = @min(argv.len, argv_buf.len - 1);
-            for (argv[0..argv_len], 0..) |arg, i| {
-                argv_buf[i] = @as([*:0]const u8, @ptrCast(arg.ptr));
+            // Every entry is one of the NUL-terminated copies above — the
+            // same bytes the execute rule was applied to.
+            var argv_buf: [max_argv_entries + 1]?[*:0]const u8 = undefined;
+            for (arg_ptrs[0..arg_count], 0..) |ptr, i| {
+                argv_buf[i] = ptr;
             }
-            argv_buf[argv_len] = null;
+            argv_buf[arg_count] = null;
 
             // Build envp: kernel requires either NULL or a pointer to a
             // null-terminated array. An empty Zig slice has undefined ptr,
@@ -562,11 +665,11 @@ pub const Sandbox = struct {
                 @ptrCast(&empty_envp);
 
             _ = std.os.linux.execve(
-                @as([*:0]const u8, @ptrCast(argv[0].ptr)),
+                arg_ptrs[0],
                 @as([*:null]const ?[*:0]const u8, @ptrCast(&argv_buf)),
                 envp_arg,
             );
-            std.os.linux.exit_group(127);
+            std.os.linux.exit_group(exit_code_exec_failed);
         }
 
         // PARENT: child built and applied its own ruleset; no cleanup here.
@@ -879,7 +982,19 @@ test "P0: the sandbox seccomp filter installs and kills a denied syscall with SI
         std.os.linux.exit_group(0);
     }
     var status: i32 = 0;
-    _ = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+    // wait4 must be retried on EINTR (a signal caught while the child is
+    // still running): the status word is read only after the wait
+    // succeeds, exactly as `ToolSubprocess.wait` does.
+    while (true) {
+        const rc = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+        if (rc >= std.math.maxInt(usize) - 4095) {
+            // A raw syscall return encodes -errno as a huge usize.
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            return error.Wait4Failed;
+        }
+        break;
+    }
     const raw: u32 = @bitCast(status);
     try testing.expect(std.os.linux.W.IFSIGNALED(raw));
     try testing.expectEqual(std.os.linux.SIG.SYS, std.os.linux.W.TERMSIG(raw));
@@ -935,4 +1050,119 @@ test "P0: the effective syscall allowlist keeps the syscalls real tools need" {
         }
         try testing.expect(found);
     }
+}
+
+// ===== F4 — the diagnostic write is retried, not fired once =====
+// A write(2) that returns EINTR (a signal arrived) or a SHORT count
+// would lose the diagnostic line — and the errno and the stage sit at the
+// END of the line, so a cut line loses exactly the part the operator
+// needs. The write is therefore retried in a bounded loop.
+
+/// The line the probe writes; the reader looks for exactly this.
+const diag_probe_line = "zargeant-sandbox: diagnostic-retry-probe\n";
+
+/// The SIGALRM handler of the write probe. It must NOT restart the
+/// interrupted syscall (no SA_RESTART), so write(2) returns EINTR.
+fn diagOnAlarm(sig: std.os.linux.SIG) callconv(.c) void {
+    _ = sig;
+}
+
+test "writeDiagnostic retries the write after an EINTR instead of losing the line" {
+    // A pipe whose buffer is FULL: the write blocks until the reader
+    // drains it. A SIGALRM (no SA_RESTART) interrupts the blocked write
+    // with EINTR — a single write loses the line, the retry writes it
+    // once the reader drains.
+    var fds: [2]i32 = undefined;
+    if (std.os.linux.pipe(&fds) != 0) return error.PipeFailed;
+
+    // Fill the pipe (non-blocking, so the fill cannot block).
+    const nonblock = @as(u32, @bitCast(std.os.linux.O{ .NONBLOCK = true }));
+    _ = std.os.linux.fcntl(fds[1], std.os.linux.F.SETFL, nonblock);
+    var filler: [4096]u8 = @splat('x');
+    while (true) {
+        const rc = std.os.linux.write(fds[1], filler[0..].ptr, filler.len);
+        if (rc == 0) break;
+        if (rc >= 0x8000_0000_0000_0000) {
+            const err = std.os.linux.errno(rc);
+            if (err == .AGAIN) break; // the pipe is full
+            return error.PipeFillFailed;
+        }
+    }
+    // Back to blocking: the diagnostic write must BLOCK — that is what
+    // makes it interruptible.
+    _ = std.os.linux.fcntl(fds[1], std.os.linux.F.SETFL, 0);
+
+    // The reader: it drains the pipe and reports whether the line ever
+    // arrived (exit 0 = the line arrived, 2 = EOF without it). It waits a
+    // moment so the alarm fires while the parent is blocked in write(2).
+    const pid = std.os.linux.fork();
+    if (pid == 0) {
+        // The reader holds NO write end: the parent closing its own copy
+        // is what makes the reader see EOF (otherwise the reader would
+        // wait for a writer that never closes).
+        _ = std.os.linux.close(fds[1]);
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&ts, null);
+
+        var pending: [256]u8 = undefined;
+        var pending_len: usize = 0;
+        while (true) {
+            var chunk: [4096]u8 = undefined;
+            const n = std.os.linux.read(fds[0], chunk[0..].ptr, chunk.len);
+            if (n == 0) break; // EOF
+            if (n >= 0x8000_0000_0000_0000) break; // read error
+            var buf: [4096 + 256]u8 = undefined;
+            @memcpy(buf[0..pending_len], pending[0..pending_len]);
+            @memcpy(buf[pending_len..][0..n], chunk[0..n]);
+            const total = pending_len + n;
+            if (std.mem.indexOf(u8, buf[0..total], diag_probe_line) != null) {
+                std.os.linux.exit_group(0);
+            }
+            // Keep the tail: the line may straddle two reads.
+            const keep = @min(diag_probe_line.len - 1, total);
+            @memcpy(pending[0..keep], buf[total - keep .. total]);
+            pending_len = keep;
+        }
+        // EOF without the line: the diagnostic was LOST.
+        std.os.linux.exit_group(2);
+    }
+
+    // fd 2 becomes the pipe's write end.
+    const saved_stderr: i32 = @intCast(std.os.linux.dup(2));
+    defer {
+        _ = std.os.linux.dup2(saved_stderr, 2);
+        _ = std.os.linux.close(saved_stderr);
+    }
+    if (std.os.linux.dup2(fds[1], 2) >= 0x8000_0000_0000_0000) return error.StderrRedirectFailed;
+
+    // The alarm (no SA_RESTART) interrupts the blocked write with EINTR.
+    // The it_value is 300_000: 0.3 s on a host whose setitimer takes the
+    // legacy 32-bit (microsecond) timespec, 0.3 ms on a host that takes
+    // the 64-bit (nanosecond) one — either way it lands while the write
+    // is blocked, and it fires ONCE (the retry must be able to finish).
+    var act = std.os.linux.Sigaction{
+        .handler = .{ .handler = &diagOnAlarm },
+        .mask = std.mem.zeroes(std.os.linux.sigset_t),
+        .flags = 0, // no SA_RESTART -> write(2) returns EINTR
+    };
+    _ = std.os.linux.sigaction(std.os.linux.SIG.ALRM, &act, null);
+    var it = std.os.linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 0 },
+        .it_value = .{ .sec = 0, .nsec = 300_000 },
+    };
+    _ = std.os.linux.setitimer(0, &it, null);
+
+    writeDiagnostic(diag_probe_line);
+
+    // Close every write end so the reader sees EOF and exits.
+    _ = std.os.linux.dup2(saved_stderr, 2);
+    _ = std.os.linux.close(fds[1]);
+
+    var status: i32 = 0;
+    _ = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+    const raw: u32 = @bitCast(status);
+
+    // The reader saw the line: the retry wrote it after the EINTR.
+    try testing.expect(std.os.linux.W.IFEXITED(raw));
+    try testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(raw));
 }

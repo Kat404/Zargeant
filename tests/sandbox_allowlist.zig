@@ -298,6 +298,29 @@ fn fixturePath(buf: *CPath) []const u8 {
     return buf.format("{s}", .{build_options.process_vm_readv_fixture});
 }
 
+/// The SIGALRM handler of the wait4 probe. It must NOT restart the
+/// interrupted syscall (no SA_RESTART), so wait4 returns EINTR.
+fn onAlarm(sig: std.os.linux.SIG) callconv(.c) void {
+    _ = sig;
+}
+
+/// wait4 with the EINTR retry `ToolSubprocess.wait` performs: a signal
+/// caught while the child is still running leaves `status` at its initial
+/// zero, and the caller would read exit 0 instead of the child's real
+/// code — and the child would stay unreaped.
+fn wait4Retry(pid: i32, status: *i32) !void {
+    while (true) {
+        const rc = std.os.linux.wait4(pid, status, 0, null);
+        if (rc >= std.math.maxInt(usize) - 4095) {
+            // A raw syscall return encodes -errno as a huge usize.
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            return error.Wait4Failed;
+        }
+        return;
+    }
+}
+
 // =============================================================================
 // S2 — a jailed process that attempts process_vm_readv dies with SIGSYS.
 // =============================================================================
@@ -311,6 +334,12 @@ test "S2: the fixture outside the sandbox reaches the syscall and is not killed"
 
     const pid = std.os.linux.fork();
     if (pid == 0) {
+        // The child waits BEFORE the exec so the parent's wait4 is still
+        // blocked when the alarm fires: the wait4 must be retried on EINTR
+        // (an unreaped child and a zero status would otherwise be read as
+        // "the fixture exited 0").
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 600 * std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&ts, null);
         var argv_buf = [2]?[*:0]const u8{ path.cstr(), null };
         var empty_envp = [1]?[*:0]const u8{null};
         _ = std.os.linux.execve(
@@ -321,8 +350,25 @@ test "S2: the fixture outside the sandbox reaches the syscall and is not killed"
         std.os.linux.exit_group(127);
     }
 
+    // The alarm (no SA_RESTART) interrupts the blocked wait4 with EINTR.
+    // The it_value is 300_000: 0.3 s on a host whose setitimer takes the
+    // legacy 32-bit (microsecond) timespec, 0.3 ms on a host that takes the
+    // 64-bit (nanosecond) one — either way it lands while the child is
+    // still running.
+    var act = std.os.linux.Sigaction{
+        .handler = .{ .handler = &onAlarm },
+        .mask = std.mem.zeroes(std.os.linux.sigset_t),
+        .flags = 0, // no SA_RESTART -> wait4 returns EINTR
+    };
+    _ = std.os.linux.sigaction(std.os.linux.SIG.ALRM, &act, null);
+    var it = std.os.linux.itimerspec{
+        .it_interval = .{ .sec = 0, .nsec = 0 },
+        .it_value = .{ .sec = 0, .nsec = 300_000 },
+    };
+    _ = std.os.linux.setitimer(0, &it, null);
+
     var status: i32 = 0;
-    _ = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+    try wait4Retry(@intCast(pid), &status);
     const raw: u32 = @bitCast(status);
 
     if (std.os.linux.W.IFSIGNALED(raw)) {

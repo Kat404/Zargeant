@@ -1112,10 +1112,16 @@ fn toolsWorkerMain(args: *const ThreadArgs) void {
     }
 }
 
-/// Parse a command-line string into argv-style slice of null-terminated
-/// string slices. Caller owns the returned memory: must free each
-/// element via `allocator.free(elem)` AND the outer slice via
+/// Parse a command-line string into argv-style slice of string slices.
+/// Caller owns the returned memory: must free each element via
+/// `allocator.free(elem)` AND the outer slice via
 /// `allocator.free(argv)`.
+///
+/// The elements are NOT null-terminated: `allocator.dupe` copies the token
+/// and nothing else, so the byte after it is whatever the allocator left
+/// there. The spawn path therefore copies every argument into its own
+/// NUL-terminated buffer before `execve` reads it as a C string
+/// (`src/sandbox.zig`, the S3/execve copy).
 ///
 /// Whitespace split (matches shells without quoting). Empty input
 /// returns an empty slice. Quoted args are NOT supported in v1 (matches

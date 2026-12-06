@@ -200,6 +200,7 @@ pub const max_path_len = 4096;
 /// Errno values the applier reasons about.
 const errno_noent: u32 = @backingInt(std.os.linux.E.NOENT);
 const errno_nametoolong: u32 = @backingInt(std.os.linux.E.NAMETOOLONG);
+const errno_einval: u32 = @backingInt(std.os.linux.E.INVAL);
 
 /// Which step of the rule application failed.
 pub const RuleStage = enum {
@@ -231,13 +232,24 @@ pub const RuleState = enum {
     /// The declared path does not exist on this host and the rule is
     /// declared optional: there is nothing to grant and nothing to protect.
     absent,
+    /// The rule was declared and could NOT be applied: the applier
+    /// aborted and this rule is the reason (the failure travels as
+    /// `RuleFailure`).
+    failed,
+    /// The rule was declared but the applier never reached it: an EARLIER
+    /// rule failed first. It is neither applied nor absent — reading it
+    /// back as `absent` would claim a grant that never happened.
+    unvisited,
 };
 
 /// Per-rule bookkeeping of one apply pass (fixed size, no allocation).
 /// This is what makes "declared == applied" OBSERVABLE (S4).
 pub const ApplyReport = struct {
-    states: [max_path_rules]RuleState = @splat(.absent),
-    /// Number of declared rules in the profile.
+    states: [max_path_rules]RuleState = @splat(.unvisited),
+    /// Number of DECLARED rules in the profile — the whole declaration,
+    /// not only the ones the applier reached. A rule that was never
+    /// visited is still a declared rule, and it reads back as
+    /// `.unvisited`.
     rule_count: usize = 0,
     /// Rules actually attached to the ruleset.
     applied_count: usize = 0,
@@ -300,8 +312,16 @@ fn accessBitsFor(access: AccessBits) u64 {
 /// Open `path` with O_PATH — the mode Landlock requires for the parent fd
 /// of a path-beneath rule. The path is copied into a fixed buffer to
 /// NUL-terminate it: a profile path is a slice, not a C string.
+///
+/// A NUL INSIDE the declared path is an invalid path, not a shorter one:
+/// Linux resolves only the bytes BEFORE the first NUL, so a rule for
+/// "/tmp\x00/child" would attach to "/tmp" and count as applied — a rule
+/// on a DIFFERENT path than the declared one. It is rejected with EINVAL
+/// (fail-closed: the caller aborts), never silently skipped and never
+/// reported as `absent`.
 fn openPath(path: []const u8) OpenOutcome {
     if (path.len >= max_path_len) return .{ .failed = errno_nametoolong };
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return .{ .failed = errno_einval };
     var buf: [max_path_len]u8 = undefined;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -342,6 +362,11 @@ pub fn buildFromProfile(
 
     report.* = .{};
     if (p.paths.len > max_path_rules) return error.TooManyRules;
+    // The DECLARED count, set BEFORE the loop: a rule the applier never
+    // reached is still a declared rule (it reads back as `.unvisited`),
+    // and a rule that failed reads back as `.failed` — neither of them
+    // may look like an `absent` grant that never happened.
+    report.rule_count = p.paths.len;
 
     const access_bits = sandbox_linux.LANDLOCK.ACCESS.FS_WRITE |
         sandbox_linux.LANDLOCK.ACCESS.FS_READ |
@@ -354,8 +379,6 @@ pub fn buildFromProfile(
     errdefer _ = std.os.linux.close(ruleset_fd);
 
     for (p.paths, 0..) |rule, i| {
-        report.rule_count = i + 1;
-
         // S3 + TOCTOU: the rule is attached to the inode the OPEN returned,
         // never to a name that could be swapped between two opens. `openPath`
         // uses O_PATH (which follows the final symlink), so the descriptor
@@ -369,6 +392,9 @@ pub fn buildFromProfile(
                     report.absent_count += 1;
                     continue;
                 }
+                // The rule FAILED: record it as such before handing the
+                // failure back. The rules after it stay `.unvisited`.
+                report.states[i] = .failed;
                 return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .open });
             },
         };
@@ -380,6 +406,7 @@ pub fn buildFromProfile(
             accessBitsFor(rule.access),
         );
         if (errno != 0) {
+            report.states[i] = .failed;
             return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .add_rule });
         }
 
