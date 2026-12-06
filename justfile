@@ -77,6 +77,7 @@ test:
     just test-tools
     just test-cancel-path
     just test-sandbox-order
+    just test-sandbox-fail-closed
     just test-tui-screen-grid
     just test-cancel-e2e
     just test-toolchain-pins
@@ -113,6 +114,10 @@ test-cancel-path:
 # Run tests/sandbox_order.zig (2 tests, S1/WU-1.1 isolation order guard)
 test-sandbox-order:
     zig build test-sandbox-order --summary all
+
+# Run tests/sandbox_fail_closed.zig (14 tests, sandbox fail-closed guards S1..S5)
+test-sandbox-fail-closed:
+    zig build test-sandbox-fail-closed --summary all
 
 # Run tests/cancel_e2e.zig (2 tests, end-to-end cancel pipe, env-gated)
 test-cancel-e2e:

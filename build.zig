@@ -387,6 +387,31 @@ pub fn build(b: *std.Build) void {
     sandbox_order_test_decl.dependOn(&run_sandbox_order_test.step);
     test_decl.dependOn(&run_sandbox_order_test.step);
 
+    // test step: tests/sandbox_fail_closed.zig (sandbox-landlock-fail-closed
+    // T-1/T-2/T-3 — S1..S5). Runtime guards: a declared rule that cannot be
+    // applied aborts the child with exit 125 plus ONE stderr diagnostic line
+    // (path + errno); FS_EXECUTE covers the real (symlink-resolved) path of
+    // the tool binary; the applied policy equals the declared one. Needs the
+    // `sandbox` import (src/root.zig re-exports src/sandbox.zig).
+    // See `odd/tasks/sandbox-landlock-fail-closed.md`.
+    const sandbox_fail_closed_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/sandbox_fail_closed.zig"),
+        .imports = &.{.{ .name = "sandbox", .module = lib_mod }},
+    });
+    const sandbox_fail_closed_test_step = b.addTest(.{ .root_module = sandbox_fail_closed_test_mod });
+    const run_sandbox_fail_closed_test = b.addRunArtifact(sandbox_fail_closed_test_step);
+    // Same reason as run_test (T-10): run the test binary as a plain child
+    // process instead of through std.zig.Server.
+    run_sandbox_fail_closed_test.stdio = .inherit;
+    const sandbox_fail_closed_test_decl = b.step(
+        "test-sandbox-fail-closed",
+        "Run tests/sandbox_fail_closed.zig (sandbox fail-closed guards S1..S5)",
+    );
+    sandbox_fail_closed_test_decl.dependOn(&run_sandbox_fail_closed_test.step);
+    test_decl.dependOn(&run_sandbox_fail_closed_test.step);
+
     // =========================================================================
     // QA 0 — Static checks: `zig build check`
     //   - `zig fmt --check` for formatting (recursive on src/, tests/, tools/)
