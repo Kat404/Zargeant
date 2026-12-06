@@ -715,11 +715,13 @@ fn writeRuleFailure(failure: sandbox_profile.RuleFailure) void {
         },
     ) catch unreachable;
 
-    // A newline or carriage return inside the path would split (or visually
-    // overwrite) the diagnostic line. The path can come from a model-generated
-    // argv[0], so neutralize both.
+    // Any C0 control byte (newline and carriage return included) or DEL
+    // inside the path would split, overwrite or inject terminal escapes into
+    // the diagnostic. The path can come from a model-generated argv[0], so
+    // neutralize ALL of them; the final newline, the errno and the stage
+    // stay untouched.
     for (line[0 .. line.len - 1]) |*c| {
-        if (c.* == '\n' or c.* == '\r') c.* = '?';
+        if (c.* < 0x20 or c.* == 0x7f) c.* = '?';
     }
     writeDiagnostic(line);
 }
@@ -1080,6 +1082,16 @@ test "Sandbox.spawnToolSubprocess child /tmp writable" {
 
 // 3.4 Filesystem enforcement — /etc/shadow is NOT in the test profile's
 // allowlist, so `cat` returns EACCES → child exits 1.
+//
+// `cat` is dispatched DIRECTLY (argv[0]), not through a shell: the sandbox
+// grants the tool binary its own execute rule over the inode the O_PATH open
+// returned, so the test does not depend on where the distro keeps `cat`.
+// A shell would resolve `cat` through PATH, and on an image where /usr/bin/cat
+// is a symlink to a tree outside the granted one (the GitHub runner ships
+// the Rust coreutils in /usr/lib/cargo/bin/coreutils), the shell's exec
+// would fail with EACCES before `cat` ever tried to read /etc/shadow — the
+// test would then measure the distro layout instead of the policy.
+//
 // The command must not redirect to /dev/null: Landlock v1 cannot grant
 // FS_WRITE on a character device, so the redirection itself would fail
 // first and the shell's own exit code (1 in bash, 2 in dash) would be
@@ -1087,7 +1099,7 @@ test "Sandbox.spawnToolSubprocess child /tmp writable" {
 test "Sandbox.spawnToolSubprocess child /etc/shadow EACCES" {
     if (!sandbox_linux.canEnforceSandbox()) return;
 
-    const argv = [_][]const u8{ "/bin/sh", "-c", "exec cat /etc/shadow" };
+    const argv = [_][]const u8{ "/bin/cat", "/etc/shadow" };
     var subs = try sandbox.Sandbox.spawnToolSubprocess(testing.allocator, test_profile, &argv, &[_][*:0]const u8{}, null);
     defer subs.deinit();
 

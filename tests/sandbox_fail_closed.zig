@@ -307,19 +307,22 @@ test "T-2: the tool binary is executable through a symlinked directory" {
     var tool = CPath{};
     var real_tool = CPath{};
     const link_dir = link.format("{s}/link", .{scratch.root.buf[0..scratch.root.len]});
-    const real_tool_path = real_tool.format("{s}/real/tool", .{scratch.root.buf[0..scratch.root.len]});
+    // The basename matters: on BusyBox images the executable picks the
+    // applet from the basename of argv[0], so a fixture named "tool" would
+    // exit 127 with "applet not found" instead of running.
+    const real_tool_path = real_tool.format("{s}/real/true", .{scratch.root.buf[0..scratch.root.len]});
 
     // The DECLARED directory is a symlink to the real one, and the binary
     // under it is a symlink to a binary that lives OUTSIDE the declared
     // tree — the layout a distro can expose.
     _ = real.format("{s}/real", .{scratch.root.buf[0..scratch.root.len]});
     _ = out.format("{s}/out", .{scratch.root.buf[0..scratch.root.len]});
-    _ = tool.format("{s}/out/tool", .{scratch.root.buf[0..scratch.root.len]});
+    _ = tool.format("{s}/out/true", .{scratch.root.buf[0..scratch.root.len]});
     try makeDir(real.cstr());
     try makeDir(out.cstr());
     try makeSymLink(real.cstr(), link.cstr());
     try copyExecutable("/bin/true", tool.cstr());
-    try makeSymLink("../out/tool", real_tool.cstr());
+    try makeSymLink("../out/true", real_tool.cstr());
 
     var rules: [5]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = link_dir, .access = .{ .read = true, .execute = true } };
@@ -358,7 +361,7 @@ test "T-3: the sandbox cannot execute a binary the declared policy does not auth
     var other = CPath{};
     var tool = CPath{};
     var cmd = CPath{};
-    const other_tool = tool.format("{s}/other/tool", .{scratch.root.buf[0..scratch.root.len]});
+    const other_tool = tool.format("{s}/other/true", .{scratch.root.buf[0..scratch.root.len]});
     _ = other.format("{s}/other", .{scratch.root.buf[0..scratch.root.len]});
     try makeDir(other.cstr());
     try copyExecutable("/bin/true", tool.cstr());
@@ -367,23 +370,40 @@ test "T-3: the sandbox cannot execute a binary the declared policy does not auth
     rules[0] = .{ .path = scratch.root.buf[0..scratch.root.len], .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
-    const profile = profileOf(&rules);
+    const root = scratch.root.buf[0..scratch.root.len];
 
-    const shell_cmd = cmd.format("exec {s}", .{other_tool});
-    const argv = [_][]const u8{ "/bin/sh", "-c", shell_cmd };
-    var sub = try sandbox.Sandbox.spawnToolSubprocess(
-        testing.allocator,
-        profile,
-        &argv,
-        &[_][*:0]const u8{},
-        null,
-    );
-    defer sub.deinit();
-    const status = try sub.wait();
+    // Control: the shell CAN exec a binary the declared policy allows
+    // (baseRules grants /bin and /usr/bin for execute). Without this control
+    // the assertion below would also pass when the sandbox never started.
+    const control_cmd = cmd.format("exec /bin/true", .{});
+    const control_argv = [_][]const u8{ "/bin/sh", "-c", control_cmd };
+    var control_err = VPath{};
+    _ = control_err.format("{s}/t3-control.err", .{root});
+    const control = try spawnObserved(&rules, &control_argv, &control_err);
+    try testing.expect(std.os.linux.W.IFEXITED(control.status));
+    try testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(control.status));
 
     // The binary is NOT in the declared policy: the exec must be refused.
-    try testing.expect(std.os.linux.W.IFEXITED(status));
-    try testing.expect(std.os.linux.W.EXITSTATUS(status) != 0);
+    var cmd2 = CPath{};
+    var err_file = VPath{};
+    _ = err_file.format("{s}/t3.err", .{root});
+    const shell_cmd = cmd2.format("exec {s}", .{other_tool});
+    const argv = [_][]const u8{ "/bin/sh", "-c", shell_cmd };
+    const obs = try spawnObserved(&rules, &argv, &err_file);
+
+    var ebuf: [1024]u8 = undefined;
+    const elen = readFileInto(err_file.cstr(), &ebuf);
+    const estderr = ebuf[0..elen];
+
+    // The shell RAN and reached the exec attempt: its own message is on
+    // stderr. A sandbox that failed earlier (seccomp 123, landlock 124, NNP
+    // 126) would print nothing here.
+    try testing.expect(
+        std.mem.indexOf(u8, estderr, "Permission denied") != null or
+            std.mem.indexOf(u8, estderr, "not found") != null,
+    );
+    try testing.expect(std.os.linux.W.IFEXITED(obs.status));
+    try testing.expect(std.os.linux.W.EXITSTATUS(obs.status) != 0);
 }
 
 test "T-3: a rule that does not get applied is reported as data, not skipped in silence" {
@@ -523,8 +543,10 @@ test "T-3: the profile module reports a failed rule without writing to stdout or
     var stderr_buf: [512]u8 = undefined;
     const stderr_len = readFileInto(stderr_path.cstr(), &stderr_buf);
 
-    try testing.expect(std.mem.indexOf(u8, stdout_buf[0..stdout_len], diagnostic_marker) == null);
-    try testing.expect(std.mem.indexOf(u8, stderr_buf[0..stderr_len], diagnostic_marker) == null);
+    // The profile module writes NOTHING: not even an unrelated line. The
+    // marker check would pass on any output that does not contain it.
+    try testing.expectEqual(@as(usize, 0), stdout_len);
+    try testing.expectEqual(@as(usize, 0), stderr_len);
 }
 
 // =============================================================================
@@ -626,9 +648,32 @@ fn expectFailClosed(
     try testing.expectEqual(exit_rule_not_applied, std.os.linux.W.EXITSTATUS(obs.status));
     try testing.expectEqual(@as(usize, 0), obs.stdout_len);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "\n"));
+    // No carriage return either: a diagnostic that sanitizes \n but keeps \r
+    // would still overwrite the line on a terminal.
+    try testing.expect(std.mem.indexOf(u8, stderr, "\r") == null);
     try testing.expect(std.mem.indexOf(u8, stderr, diagnostic_marker) != null);
     try testing.expect(std.mem.indexOf(u8, stderr, want_errno) != null);
     try testing.expect(!fileExists(marker.cstr()));
+}
+
+/// True when the process can bypass file permission checks (CAP_DAC_OVERRIDE
+/// or CAP_DAC_READ_SEARCH). Then a mode-000 directory does not block
+/// traversal and the EACCES fixture yields ENOENT instead, so the EACCES
+/// cases are skipped (the other errno cases still run).
+fn dacBypassEffective() bool {
+    const raw = std.os.linux.open("/proc/self/status", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (raw >= 0x8000_0000_0000_0000) return false;
+    const fd: i32 = @intCast(raw);
+    defer _ = std.os.linux.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = readToEnd(fd, &buf);
+    const status = buf[0..n];
+    const start = std.mem.indexOf(u8, status, "CapEff:") orelse return false;
+    const hex = std.mem.trim(u8, status[start + "CapEff:".len ..], " \t\r\n");
+    const cap_eff = std.fmt.parseInt(u64, hex, 16) catch return false;
+    const cap_dac_override: u64 = 1 << 1;
+    const cap_dac_read_search: u64 = 1 << 2;
+    return (cap_eff & (cap_dac_override | cap_dac_read_search)) != 0;
 }
 
 /// The shared fixture set: a regular file (ENOTDIR source), a symlink loop
@@ -686,11 +731,12 @@ test "V-R1 (S1/S2/S5): every errno class of an unappliable rule aborts with 125 
         path: []const u8,
         errno: []const u8,
         access: sandbox_profile.AccessBits,
+        skip_on_dac_bypass: bool = false,
     }{
         // openat failures (stage=open).
         .{ .name = "enotdir", .path = s_enotdir, .errno = "errno=20", .access = .{ .read = true } },
         .{ .name = "eloop", .path = s_eloop, .errno = "errno=40", .access = .{ .read = true } },
-        .{ .name = "eacces", .path = s_eacces, .errno = "errno=13", .access = .{ .read = true } },
+        .{ .name = "eacces", .path = s_eacces, .errno = "errno=13", .access = .{ .read = true }, .skip_on_dac_bypass = true },
         .{ .name = "enoent", .path = fx.missing.slice(), .errno = "errno=2", .access = .{ .read = true } },
         // landlock_add_rule failure (stage=add_rule): a rule that grants
         // nothing is rejected by the kernel with ENOMSG.
@@ -698,6 +744,10 @@ test "V-R1 (S1/S2/S5): every errno class of an unappliable rule aborts with 125 
     };
 
     for (cases) |c| {
+        // A privileged run (root or CAP_DAC_OVERRIDE) cannot produce the
+        // EACCES fixture: the mode-000 directory is traversable and the
+        // missing child yields ENOENT instead.
+        if (c.skip_on_dac_bypass and dacBypassEffective()) continue;
         var rules: [6]sandbox_profile.PathRule = undefined;
         rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
         for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
@@ -733,6 +783,9 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
         .{ .name = "opt-eacces", .path = s_eacces, .errno = "errno=13" },
     };
     for (fatal) |c| {
+        // Same privileged-run caveat as in V-R1: with DAC bypass the
+        // mode-000 fixture yields ENOENT, not EACCES.
+        if (std.mem.eql(u8, c.name, "opt-eacces") and dacBypassEffective()) continue;
         var rules: [6]sandbox_profile.PathRule = undefined;
         rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
         for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
@@ -988,10 +1041,14 @@ test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE director
     _ = out.format("{s}/v-out", .{root});
     try makeDir(out.cstr());
     var tool = VPath{};
-    _ = tool.format("{s}/v-out/tool", .{root});
+    _ = tool.format("{s}/v-out/sh", .{root});
     try copyExecutable("/bin/sh", tool.cstr());
     var link = VPath{};
-    const link_path = link.format("{s}/v-link-tool", .{root});
+    // The basename must stay "sh": BusyBox picks the applet from argv[0].
+    const link_path = link.format("{s}/v-link/sh", .{root});
+    var link_dir = VPath{};
+    _ = link_dir.format("{s}/v-link", .{root});
+    try makeDir(link_dir.cstr());
     try makeSymLink(tool.cstr(), link.cstr());
 
     // The declared policy grants NO execute on the tool's directory.

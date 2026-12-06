@@ -276,14 +276,6 @@ const OpenOutcome = union(enum) {
     failed: u32,
 };
 
-/// The outcome of resolving a declared path to its canonical form.
-pub const ResolveOutcome = union(enum) {
-    /// The resolved path, inside the caller's buffer.
-    resolved: []const u8,
-    /// The path could not be opened: the raw errno.
-    failed: u32,
-};
-
 /// The Landlock access bits a rule grants.
 fn accessBitsFor(access: AccessBits) u64 {
     var bits: u64 = 0;
@@ -310,38 +302,6 @@ fn openPath(path: []const u8) OpenOutcome {
     );
     if (rc >= 0x8000_0000_0000_0000) return .{ .failed = @backingInt(std.os.linux.errno(rc)) };
     return .{ .fd = @intCast(rc) };
-}
-
-/// Resolve `path` to its canonical (symlink-free) form.
-///
-/// The kernel resolves every symlink component when the path is opened
-/// with O_PATH; the canonical name of the resulting object is read back
-/// from /proc/self/fd. When /proc is not available the DECLARED path is
-/// returned: the rule then attaches to the very same inode (openat
-/// follows symlinks), so the sandbox behaves identically — only the
-/// diagnostic names the declared path instead of the resolved one.
-pub fn resolveRealPath(path: []const u8, buf: []u8) ResolveOutcome {
-    const opened = openPath(path);
-    const fd = switch (opened) {
-        .fd => |f| f,
-        .failed => |errno| return .{ .failed = errno },
-    };
-    defer _ = std.os.linux.close(fd);
-
-    var link_buf: [64]u8 = undefined;
-    const link_path = std.fmt.bufPrint(&link_buf, "/proc/self/fd/{d}", .{fd}) catch
-        return .{ .resolved = path };
-    link_buf[link_path.len] = 0;
-    const rc = std.os.linux.syscall3(
-        .readlink,
-        @intFromPtr(&link_buf[0]),
-        @intFromPtr(buf.ptr),
-        buf.len,
-    );
-    if (rc >= 0x8000_0000_0000_0000) return .{ .resolved = path };
-    const n: usize = rc;
-    if (n == 0 or n >= buf.len) return .{ .resolved = path };
-    return .{ .resolved = buf[0..n] };
 }
 
 /// Open a Landlock ruleset from `p` and add beneath-rules for each path.
@@ -384,26 +344,19 @@ pub fn buildFromProfile(
     for (p.paths, 0..) |rule, i| {
         report.rule_count = i + 1;
 
-        // S3: the rule is attached to the REAL path of the declared path.
-        // Landlock attaches a rule to the final inode, so a rule on the
-        // resolved path also covers the access through the symlink.
-        var resolved_buf: [max_path_len]u8 = undefined;
-        const resolved = switch (resolveRealPath(rule.path, &resolved_buf)) {
-            .resolved => |resolved_path| resolved_path,
+        // S3 + TOCTOU: the rule is attached to the inode the OPEN returned,
+        // never to a name that could be swapped between two opens. `openPath`
+        // uses O_PATH (which follows the final symlink), so the descriptor
+        // IS the target inode — the same object `execve` would use.
+        const opened = openPath(rule.path);
+        const fd = switch (opened) {
+            .fd => |f| f,
             .failed => |errno| {
                 if (errno == errno_noent and rule.optional) {
                     report.states[i] = .absent;
                     report.absent_count += 1;
                     continue;
                 }
-                return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .open });
-            },
-        };
-
-        const opened = openPath(resolved);
-        const fd = switch (opened) {
-            .fd => |f| f,
-            .failed => |errno| {
                 return ruleFailed(ruleset_fd, .{ .path = rule.path, .errno = errno, .stage = .open });
             },
         };
@@ -443,23 +396,19 @@ fn ruleFailed(ruleset_fd: i32, failure: RuleFailure) ApplyOutcome {
 /// it may read and execute). The binary itself can live outside those
 /// directories — a distro can expose it through a symlink, or the tool can
 /// be a symlink into another tree — so the sandbox grants the binary its
-/// own rule, attached to its RESOLVED path (Landlock attaches the rule to
-/// the final inode, so the rule covers the access through the symlink).
+/// own rule. The rule is attached to the INODE the O_PATH open returned
+/// (which follows the final symlink), so it covers the access through the
+/// symlink and cannot be swapped for another object afterwards (TOCTOU).
 ///
 /// The access rights are READ|EXECUTE: the kernel opens the binary with
 /// FMODE_EXEC, which includes FMODE_READ, so a rule with EXECUTE alone
 /// would deny the execve itself.
 pub fn addToolExecuteRule(ruleset_fd: i32, tool_path: []const u8) ToolRuleOutcome {
-    var resolved_buf: [max_path_len]u8 = undefined;
-    const resolved = switch (resolveRealPath(tool_path, &resolved_buf)) {
-        .resolved => |p| p,
-        .failed => |errno| {
-            if (errno == errno_noent) return .absent;
-            return .{ .failed = .{ .path = tool_path, .errno = errno, .stage = .open } };
-        },
-    };
-
-    const opened = openPath(resolved);
+    // TOCTOU: the rule is attached to the inode the OPEN returned, never to
+    // a name that could be swapped between two opens. `openPath` uses O_PATH
+    // (which follows the final symlink), so the descriptor IS the target
+    // inode — the same object `execve` will use.
+    const opened = openPath(tool_path);
     const fd = switch (opened) {
         .fd => |f| f,
         .failed => |errno| {
