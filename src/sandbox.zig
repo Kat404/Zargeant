@@ -1390,3 +1390,57 @@ test "DIAG: sandbox exec of binaries outside argv[0]" {
         );
     }
 }
+
+fn diagCanonical(path: []const u8, buf: []u8) void {
+    var pbuf: [512]u8 = undefined;
+    if (path.len >= pbuf.len) return;
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const rc = std.os.linux.syscall4(
+        .openat,
+        @as(u32, @bitCast(@as(i32, std.os.linux.AT.FDCWD))),
+        @intFromPtr(&pbuf[0]),
+        @as(u32, @bitCast(std.os.linux.O{ .PATH = true, .CLOEXEC = true })),
+        0,
+    );
+    if (rc >= 0x8000_0000_0000_0000) {
+        std.debug.print(
+            "\nDIAG {s} open failed errno={d}\n",
+            .{ path, @backingInt(std.os.linux.errno(rc)) },
+        );
+        return;
+    }
+    const fd: i32 = @intCast(rc);
+    defer _ = std.os.linux.close(fd);
+
+    var link_buf: [64]u8 = undefined;
+    const link_path = std.fmt.bufPrint(&link_buf, "/proc/self/fd/{d}", .{fd}) catch return;
+    link_buf[link_path.len] = 0;
+    const r = std.os.linux.syscall3(
+        .readlink,
+        @intFromPtr(&link_buf[0]),
+        @intFromPtr(buf.ptr),
+        buf.len,
+    );
+    if (r >= 0x8000_0000_0000_0000) {
+        std.debug.print(
+            "\nDIAG {s} readlink failed errno={d}\n",
+            .{ path, @backingInt(std.os.linux.errno(r)) },
+        );
+        return;
+    }
+    std.debug.print("\nDIAG {s} -> canonical={s}\n", .{ path, buf[0..@intCast(r)] });
+}
+
+test "DIAG2: canonical paths and modes of the runner binaries" {
+    const probes = [_][]const u8{
+        "/usr/bin",         "/bin",
+        "/usr/bin/cat",     "/usr/bin/ls",
+        "/usr/bin/true",    "/usr/bin/dash",
+        "/usr/bin/sh",      "/bin/cat",
+        "/bin/true",        "/usr/local/bin/cat",
+        "/usr/local/bin/ls",
+    };
+    var buf: [4096]u8 = undefined;
+    for (probes) |p| diagCanonical(p, &buf);
+}
