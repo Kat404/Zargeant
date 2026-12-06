@@ -387,6 +387,150 @@ pub fn build(b: *std.Build) void {
     sandbox_order_test_decl.dependOn(&run_sandbox_order_test.step);
     test_decl.dependOn(&run_sandbox_order_test.step);
 
+    // test step: tests/sandbox_fail_closed.zig (sandbox-landlock-fail-closed
+    // T-1/T-2/T-3 — S1..S5). Runtime guards: a declared rule that cannot be
+    // applied aborts the child with exit 125 plus ONE stderr diagnostic line
+    // (path + errno); FS_EXECUTE covers the real (symlink-resolved) path of
+    // the tool binary; the applied policy equals the declared one. Needs the
+    // `sandbox` import (src/root.zig re-exports src/sandbox.zig).
+    // See `odd/tasks/sandbox-landlock-fail-closed.md`.
+    const sandbox_fail_closed_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/sandbox_fail_closed.zig"),
+        .imports = &.{.{ .name = "sandbox", .module = lib_mod }},
+    });
+    const sandbox_fail_closed_test_step = b.addTest(.{ .root_module = sandbox_fail_closed_test_mod });
+    const run_sandbox_fail_closed_test = b.addRunArtifact(sandbox_fail_closed_test_step);
+    // Same reason as run_test (T-10): run the test binary as a plain child
+    // process instead of through std.zig.Server.
+    run_sandbox_fail_closed_test.stdio = .inherit;
+    const sandbox_fail_closed_test_decl = b.step(
+        "test-sandbox-fail-closed",
+        "Run tests/sandbox_fail_closed.zig (sandbox fail-closed guards S1..S5)",
+    );
+    sandbox_fail_closed_test_decl.dependOn(&run_sandbox_fail_closed_test.step);
+    test_decl.dependOn(&run_sandbox_fail_closed_test.step);
+
+    // test step: tests/sandbox_allowlist.zig (sandbox-effective-allowlist
+    // T-1..T-4 — S1..S5). The effective seccomp allowlist must contain no
+    // blacklisted syscall and no ABI hole, the profile deny-lists must cover
+    // the blacklist explicitly, and a jailed process that attempts
+    // `process_vm_readv` must die with SIGSYS.
+    //
+    // The S2 probe is a real binary (tests/fixtures/process_vm_readv.zig): it
+    // is built here and its emitted path reaches the test through a
+    // `build_options` module (`addOptionPath` creates the transitive step
+    // dependency on the artifact, so the binary always exists before the test
+    // runs).
+    const pvm_fixture_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/fixtures/process_vm_readv.zig"),
+    });
+    const pvm_fixture = b.addExecutable(.{
+        .name = "process-vm-readv-fixture",
+        .root_module = pvm_fixture_mod,
+    });
+    const sandbox_allowlist_opts = b.addOptions();
+    sandbox_allowlist_opts.addOptionPath(
+        "process_vm_readv_fixture",
+        pvm_fixture.getEmittedBin(),
+    );
+    const sandbox_allowlist_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/sandbox_allowlist.zig"),
+        .imports = &.{
+            .{ .name = "sandbox", .module = lib_mod },
+            .{ .name = "runtime", .module = lib_mod },
+            .{ .name = "build_options", .module = sandbox_allowlist_opts.createModule() },
+        },
+    });
+    const sandbox_allowlist_test_step = b.addTest(.{ .root_module = sandbox_allowlist_test_mod });
+    const run_sandbox_allowlist_test = b.addRunArtifact(sandbox_allowlist_test_step);
+    // Same reason as run_test (T-10): exec the test binary directly.
+    run_sandbox_allowlist_test.stdio = .inherit;
+    // The S3 static guard reads `src/sandbox.zig` from the repository root.
+    run_sandbox_allowlist_test.setCwd(b.path("."));
+    const sandbox_allowlist_test_decl = b.step(
+        "test-sandbox-allowlist",
+        "Run tests/sandbox_allowlist.zig (effective allowlist + deny-list guards, S1..S5)",
+    );
+    sandbox_allowlist_test_decl.dependOn(&run_sandbox_allowlist_test.step);
+    test_decl.dependOn(&run_sandbox_allowlist_test.step);
+
+    // =========================================================================
+    // Independent-verifier durable probes for the effective allowlist (#65).
+    //
+    //   - tests/sandbox_allowlist_abi.zig    : the ABI ground truth is the
+    //     SYSTEM table (/usr/include/asm/unistd_64.h), read at run time — not
+    //     std.os.linux.SYS and not a hardcoded number table. It also checks
+    //     that every per-entry comment of both deny-lists names the syscall
+    //     the number really has.
+    //   - tests/sandbox_allowlist_kernel.zig : the KERNEL's verdict, observed
+    //     from inside the jail (SIGSYS vs. reached). The fixture forks a
+    //     child per syscall number and reports what happened to it.
+    //
+    // Two separate steps: a failure points at ONE artifact instead of twenty.
+    const syscall_matrix_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/fixtures/syscall_matrix.zig"),
+    });
+    const syscall_matrix_fixture = b.addExecutable(.{
+        .name = "syscall-matrix-fixture",
+        .root_module = syscall_matrix_mod,
+    });
+    const sandbox_allowlist_kernel_opts = b.addOptions();
+    sandbox_allowlist_kernel_opts.addOptionPath(
+        "syscall_matrix_fixture",
+        syscall_matrix_fixture.getEmittedBin(),
+    );
+
+    const sandbox_allowlist_abi_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/sandbox_allowlist_abi.zig"),
+        .imports = &.{
+            .{ .name = "sandbox", .module = lib_mod },
+            .{ .name = "runtime", .module = lib_mod },
+        },
+    });
+    const sandbox_allowlist_abi_test_step = b.addTest(.{ .root_module = sandbox_allowlist_abi_test_mod });
+    const run_sandbox_allowlist_abi_test = b.addRunArtifact(sandbox_allowlist_abi_test_step);
+    // Same reason as run_test (T-10): exec the test binary directly.
+    run_sandbox_allowlist_abi_test.stdio = .inherit;
+    // The ABI probe reads src/*.zig from the repository root.
+    run_sandbox_allowlist_abi_test.setCwd(b.path("."));
+    const sandbox_allowlist_abi_test_decl = b.step(
+        "test-sandbox-allowlist-abi",
+        "Run tests/sandbox_allowlist_abi.zig (allowlist guards against the SYSTEM ABI table)",
+    );
+    sandbox_allowlist_abi_test_decl.dependOn(&run_sandbox_allowlist_abi_test.step);
+    test_decl.dependOn(&run_sandbox_allowlist_abi_test.step);
+
+    const sandbox_allowlist_kernel_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("tests/sandbox_allowlist_kernel.zig"),
+        .imports = &.{
+            .{ .name = "sandbox", .module = lib_mod },
+            .{ .name = "build_options", .module = sandbox_allowlist_kernel_opts.createModule() },
+        },
+    });
+    const sandbox_allowlist_kernel_test_step = b.addTest(.{ .root_module = sandbox_allowlist_kernel_test_mod });
+    const run_sandbox_allowlist_kernel_test = b.addRunArtifact(sandbox_allowlist_kernel_test_step);
+    // Same reason as run_test (T-10): exec the test binary directly.
+    run_sandbox_allowlist_kernel_test.stdio = .inherit;
+    run_sandbox_allowlist_kernel_test.setCwd(b.path("."));
+    const sandbox_allowlist_kernel_test_decl = b.step(
+        "test-sandbox-allowlist-kernel",
+        "Run tests/sandbox_allowlist_kernel.zig (the kernel's verdict from inside the jail)",
+    );
+    sandbox_allowlist_kernel_test_decl.dependOn(&run_sandbox_allowlist_kernel_test.step);
+    test_decl.dependOn(&run_sandbox_allowlist_kernel_test.step);
+
     // =========================================================================
     // QA 0 — Static checks: `zig build check`
     //   - `zig fmt --check` for formatting (recursive on src/, tests/, tools/)
