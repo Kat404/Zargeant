@@ -79,6 +79,8 @@ test:
     just test-sandbox-order
     just test-sandbox-fail-closed
     just test-sandbox-allowlist
+    just test-sandbox-allowlist-abi
+    just test-sandbox-allowlist-kernel
     just test-tui-screen-grid
     just test-cancel-e2e
     just test-toolchain-pins
@@ -123,6 +125,14 @@ test-sandbox-fail-closed:
 # Run tests/sandbox_allowlist.zig (effective allowlist + deny-list guards, S1..S5)
 test-sandbox-allowlist:
     zig build test-sandbox-allowlist --summary all
+
+# Run tests/sandbox_allowlist_abi.zig (allowlist vs the SYSTEM ABI table, S1/S3/S4)
+test-sandbox-allowlist-abi:
+    zig build test-sandbox-allowlist-abi --summary all
+
+# Run tests/sandbox_allowlist_kernel.zig (the kernel's verdict from inside the jail)
+test-sandbox-allowlist-kernel:
+    zig build test-sandbox-allowlist-kernel --summary all
 
 # Run tests/cancel_e2e.zig (2 tests, end-to-end cancel pipe, env-gated)
 test-cancel-e2e:
