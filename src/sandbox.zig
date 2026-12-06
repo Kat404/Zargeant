@@ -1341,3 +1341,52 @@ test "P0: the effective syscall allowlist keeps the syscalls real tools need" {
         try testing.expect(found);
     }
 }
+
+// =============================================================================
+// TEMPORARY DIAGNOSTIC — runner exec of binaries outside argv[0].
+// Remove after the CI run: it only prints, it asserts nothing.
+// =============================================================================
+
+fn diagReadAll(fd: i32, buf: []u8) usize {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const rc = std.os.linux.read(fd, buf[total..].ptr, buf.len - total);
+        if (rc == 0) break;
+        if (rc >= 0x8000_0000_0000_0000) break;
+        total += rc;
+    }
+    return total;
+}
+
+test "DIAG: sandbox exec of binaries outside argv[0]" {
+    if (!sandbox_linux.canEnforceSandbox()) return;
+
+    const variants = [_][]const u8{
+        "exec cat /etc/shadow",
+        "exec /usr/bin/cat /etc/shadow",
+        "exec /bin/cat /etc/shadow",
+        "exec /usr/bin/true",
+        "exec /bin/true",
+        "exec /usr/bin/dash -c true",
+        "echo PATH=$PATH; command -v cat; command -v ls; command -v sh; ls -l /usr/bin/cat /bin/cat 2>&1",
+    };
+
+    for (variants) |cmd| {
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+        var subs = try sandbox.Sandbox.spawnToolSubprocess(
+            testing.allocator,
+            test_profile,
+            &argv,
+            &[_][*:0]const u8{},
+            null,
+        );
+        defer subs.deinit();
+        const status = try subs.wait();
+        var buf: [2048]u8 = undefined;
+        const n = diagReadAll(subs.stdout_fd, &buf);
+        std.debug.print(
+            "\nDIAG cmd=[{s}] exited={any} status={d} stdout=[{s}]\n",
+            .{ cmd, std.os.linux.W.IFEXITED(status), status, buf[0..n] },
+        );
+    }
+}
