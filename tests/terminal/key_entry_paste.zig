@@ -34,7 +34,7 @@ const event = @import("event");
 test "pty integration: 64-char bracketed paste round-trip" {
     if (builtin.target.os.tag != .linux) {
         // Linux-only — relies on /dev/ptmx + TIOCGPTPEER + ptsname for a
-        // real pty. The CI matrix is Linux-only (Arch + ubuntu-24.04)
+        // real pty. The CI matrix is Linux-only (Arch + the pinned CI image)
         // per tests/tui/terminal_smoke.zig:99-105 precedent.
         return;
     }

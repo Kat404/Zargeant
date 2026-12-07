@@ -304,9 +304,16 @@ because of an image change, not a code change (issue #66).
 ubuntu-24.04` in `.github/workflows/ci.yml`, keep every job's
 `timeout-minutes` (a job without a ceiling can hang for the runner's whole
 360-minute default), and record why in
-`odd/tasks/ci-pinned-runner-and-timeout.md`. The guard
-`tests/toolchain_pins.zig` (S7) fails the build if a floating tag comes back
-or if a job loses its `timeout-minutes`.
+`odd/tasks/ci-pinned-runner-and-timeout.md`. Nothing else hardcodes the
+version: the rest of the repo says "the pinned CI image", so a bump touches
+only the workflow and this section.
+
+**The floating tag must not appear in the workflow file at all** — not even in
+a comment. The guard `tests/toolchain_pins.zig` (S7) scans the whole file for
+`ubuntu-latest`, `macos-latest` and `windows-latest` (that way every YAML
+shape is covered, not just the ones the guard knows how to parse), and it
+fails the build if a floating tag comes back, if a job loses its own
+`timeout-minutes`, or if it cannot read any job at all.
 
 **Timeouts**: the `test` job runs the whole suite three times (Debug +
 ReleaseSafe + ReleaseFast), so it gets 30 minutes; `strict-tdd` is a grep over

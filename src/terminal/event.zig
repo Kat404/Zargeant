@@ -806,7 +806,7 @@ pub const Parser = struct {
 pub fn pollReadable(io: std.Io, file: std.Io.File) bool {
     _ = io;
     if (builtin.target.os.tag != .linux) {
-        // ponytail: only Linux is in the CI matrix (Arch + ubuntu-24.04);
+        // ponytail: only Linux is in the CI matrix (Arch + the pinned CI image);
         // return true as a non-lying best-effort on other platforms.
         return true;
     }

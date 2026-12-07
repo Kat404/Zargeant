@@ -608,7 +608,7 @@ pub fn build(b: *std.Build) void {
         "qa-helgrind",
         "Run valgrind --tool=helgrind --error-exitcode=1 on the built binary (slow, ~minutes). " ++
             "Default: OFF (toolchain-dependent: binary ReleaseFast+znver1 decodes fine on local valgrind 3.25.1 " ++
-            "but SIGILLs on the ubuntu-24.04 CI's valgrind 3.22.0). Pass -Dqa-helgrind=true locally for thorough pre-merge. " ++
+            "but SIGILLs on the pinned CI image's valgrind 3.22.0). Pass -Dqa-helgrind=true locally for thorough pre-merge. " ++
             "Builds with -Dcpu=znver1 -Doptimize=ReleaseFast (no AVX-512, stripped) and " ++
             "wraps with a 300s timeout. Timeout exit code 124 is treated as pass (no races detected).",
     ) orelse false;
@@ -647,7 +647,7 @@ pub fn build(b: *std.Build) void {
     const verify_step = b.step(
         "verify",
         "Strict QA gamut (compile-first): QA 0..6 by default. " ++
-            "Adds QA 7 helgrind only if you pass `-Dqa-helgrind=true` (toolchain-dependent: valgrind 3.22.0 on the ubuntu-24.04 CI cannot decode the LTO ReleaseFast binary — `zig build verify` runs QA 0..6 only on CI).",
+            "Adds QA 7 helgrind only if you pass `-Dqa-helgrind=true` (toolchain-dependent: valgrind 3.22.0 on the pinned CI image cannot decode the LTO ReleaseFast binary — `zig build verify` runs QA 0..6 only on CI).",
     );
     verify_step.dependOn(check_step);
     verify_step.dependOn(check_syscalls_step);
