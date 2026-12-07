@@ -192,6 +192,7 @@ The project uses [`just`](https://github.com/casey/just) as a thin wrapper over 
 | Test     | `just test-cancel-path`   | `tests/tui/cancel_path.zig` (CAP-09 wiring guard).                             |
 | Test     | `just test-cancel-e2e`    | `tests/cancel_e2e.zig` (env-gated end-to-end cancel pipe).                     |
 | Test     | `just test-sandbox-order` | `tests/sandbox_order.zig` (S1/WU-1.1 isolation-order guard).                  |
+| Test     | `just test-sandbox-fail-closed` | `tests/sandbox_fail_closed.zig` (fail-closed guards S1..S5, exit 125).     |
 | Test     | `just test-tui-screen-grid` | `tests/tui/screen_grid.zig` (ScreenGrid value type).                        |
 | Test     | `just test-toolchain-pins` | `tests/toolchain_pins.zig` (toolchain pin / `gga` / README guards).        |
 | Test     | `just test-ci-stale-image` | `tools/local-ci-stale-image.test.sh` (stale CI image must be re-baked).     |
