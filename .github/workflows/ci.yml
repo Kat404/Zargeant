@@ -16,7 +16,8 @@ jobs:
     # GitHub can change the environment without the repo changing and the gate
     # breaks on its own (it did, on 2026-10-30). To move the image, change
     # this line and record why in odd/tasks/ci-pinned-runner-and-timeout.md
-    # (the S7 guard only forbids the FLOATING tags, so it needs no edit).
+    # (the S7 guard forbids the FLOATING tags and requires a timeout-minutes
+    # on every job, so neither of them needs an edit).
     timeout-minutes: 30
     strategy:
       fail-fast: false

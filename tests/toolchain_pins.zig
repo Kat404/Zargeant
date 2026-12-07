@@ -65,12 +65,14 @@ pub const GuardError = error{
     GgaMentionFound,
     /// tools/local-ci.sh does not compare the image's Zig against the pin.
     StaleImageGuardMissing,
-    /// The CI workflow declares a floating runner image (ubuntu-latest).
+    /// The CI workflow mentions a floating runner image (ubuntu-latest).
     FloatingRunnerTag,
-    /// The CI workflow declares no job at all.
+    /// The CI workflow declares no job the guard can read.
     NoJobFound,
-    /// A CI job declares no timeout-minutes.
+    /// A CI job declares no timeout-minutes of its own.
     JobWithoutTimeout,
+    /// The CI workflow declares more jobs than the guard accepts.
+    TooManyWorkflowJobs,
 } || std.Io.Dir.ReadFileAllocError;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -924,6 +926,18 @@ test "S5: tools/local-ci.sh reports the mismatch and re-bakes the CI image" {
 // without the repo changing: the gate then breaks on its own, and nobody can
 // review or reproduce the image it broke on. And a job without a timeout can
 // hang for the whole runner budget (GitHub's default is 360 minutes).
+//
+// The runner check is deliberately NOT a YAML parser: a floating tag is
+// forbidden ANYWHERE in the workflow, whatever shape declares it (a matrix
+// list, a matrix mapping entry, an array-valued runs-on, a value with a
+// trailing comment). A tag named in a comment is refused too — the message
+// says so — because "no floating tag in this file" is the contract the
+// documented bump procedure relies on.
+//
+// The timeout check IS structural, because a timeout has to belong to a job:
+// the job keys are found by their indentation under `jobs:`, and only a
+// timeout at the job's OWN level counts — a step-level timeout-minutes is a
+// different key and does not bound the job.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The runner tags that float. GitHub may move them to a new image at any
@@ -934,95 +948,51 @@ const floating_runner_tags = [_][]const u8{
     "windows-latest",
 };
 
-/// One runner image the workflow declares.
-const DeclaredRunner = struct {
-    /// The image exactly as the workflow writes it.
-    image: []const u8,
-    /// The 1-based line it was declared on.
-    line: usize,
-};
-
-const max_declared_runners = 32;
 const max_workflow_jobs = 32;
 
-/// Collect every runner image the workflow declares:
-///   * the `os:` list of a matrix, in FLOW style (`os: [a, b]`) and in BLOCK
-///     style (`os:` followed by `- a` lines) — both are valid YAML and both
-///     decide where the job really runs;
-///   * the literal value of a `runs-on:`.
-/// A `runs-on: ${{ matrix.os }}` is an EXPRESSION, not an image: the matrix it
-/// points at is collected through its own `os:` list. Comment lines are
-/// ignored: naming a floating tag in prose is harmless.
-fn collectDeclaredRunners(text: []const u8, out: *[max_declared_runners]DeclaredRunner) usize {
-    var count: usize = 0;
-    var line_no: usize = 0;
-    var offset: usize = 0;
-    while (offset <= text.len) {
-        const end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
-        const line = text[offset..end];
-        const next_offset = end + 1;
-        line_no += 1;
+/// One CI job of the workflow.
+const WorkflowJob = struct {
+    /// The job's name, as written.
+    name: []const u8,
+    /// The 1-based line its key is on.
+    line: usize,
+    /// Whether the job declares its own timeout-minutes.
+    has_timeout: bool,
+};
 
-        const trimmed = std.mem.trim(u8, line, " \t");
-        if (trimmed.len == 0 or trimmed[0] == '#') {
-            offset = next_offset;
-            continue;
-        }
-
-        if (std.mem.indexOf(u8, line, "os:")) |pos| {
-            const after = std.mem.trim(u8, line[pos + 3 ..], " \t");
-            if (after.len == 0) {
-                // Block style: the images are the following `- image` lines.
-                var look = next_offset;
-                var look_line = line_no + 1;
-                while (look < text.len) {
-                    const look_end = std.mem.indexOfScalarPos(u8, text, look, '\n') orelse text.len;
-                    const look_text = std.mem.trim(u8, text[look..look_end], " \t");
-                    if (!std.mem.startsWith(u8, look_text, "- ")) break;
-                    const image = std.mem.trim(u8, look_text[2..], " \t\"'");
-                    if (image.len != 0 and count < out.len) {
-                        out[count] = .{ .image = image, .line = look_line };
-                        count += 1;
-                    }
-                    look = look_end + 1;
-                    look_line += 1;
-                }
-            } else if (after[0] == '[') {
-                // Flow style: `os: [a, b]`.
-                const close = std.mem.indexOfScalar(u8, after, ']') orelse after.len;
-                var it = std.mem.splitScalar(u8, after[1..close], ',');
-                while (it.next()) |raw| {
-                    const image = std.mem.trim(u8, raw, " \t\"'");
-                    if (image.len == 0) continue;
-                    if (count >= out.len) break;
-                    out[count] = .{ .image = image, .line = line_no };
-                    count += 1;
-                }
-            }
-        }
-
-        if (std.mem.indexOf(u8, line, "runs-on:")) |pos| {
-            const value = std.mem.trim(u8, line[pos + 8 ..], " \t\"'");
-            if (value.len == 0) continue;
-            if (count >= out.len) break;
-            out[count] = .{ .image = value, .line = line_no };
-            count += 1;
-        }
-
-        offset = next_offset;
+/// The text of a YAML line without its trailing comment. A '#' opens a
+/// comment only at the start of the line or after a space.
+fn stripYamlComment(line: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] != '#') continue;
+        if (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t') return line[0..i];
     }
-    return count;
+    return line;
 }
 
-/// Collect the CI jobs that declare no `timeout-minutes`, by line. A job is
-/// a key at two-space indentation under `jobs:`; its block runs until the
-/// next job key. Counting occurrences of the string instead would be fooled
-/// by a comment and would miss a job that declares no `runs-on:`.
-fn collectJobsWithoutTimeout(text: []const u8, out: *[max_workflow_jobs]usize) usize {
+/// The number of leading spaces of a line.
+fn indentOf(line: []const u8) usize {
+    var n: usize = 0;
+    while (n < line.len and line[n] == ' ') n += 1;
+    return n;
+}
+
+/// Collect the CI jobs of the workflow and whether each declares its own
+/// `timeout-minutes`.
+///
+/// A job is a key under `jobs:`: the indentation of the first key after it
+/// fixes the job level, and a job key is a line at that level whose
+/// comment-stripped text ends with ':'. A `timeout-minutes:` counts only at
+/// the job's own level (one level deeper than the job key): a step-level
+/// timeout is a different key and does not bound the job.
+///
+/// Fails closed: a job without its own ceiling, and a workflow with more
+/// jobs than the guard accepts, are errors — never a silent pass.
+fn collectWorkflowJobs(text: []const u8, out: *[max_workflow_jobs]WorkflowJob) GuardError!usize {
     var count: usize = 0;
     var in_jobs = false;
-    var job_line: usize = 0;
-    var job_has_timeout = false;
+    var job_indent: ?usize = null;
 
     var line_no: usize = 0;
     var offset: usize = 0;
@@ -1031,32 +1001,58 @@ fn collectJobsWithoutTimeout(text: []const u8, out: *[max_workflow_jobs]usize) u
         const raw = text[offset..end];
         const next_offset = end + 1;
         line_no += 1;
-        const trimmed = std.mem.trim(u8, raw, " \t");
+        const trimmed = std.mem.trim(u8, stripYamlComment(raw), " \t");
 
         if (std.mem.eql(u8, trimmed, "jobs:")) {
             in_jobs = true;
-        } else if (in_jobs and trimmed.len != 0 and trimmed[0] != '#') {
-            // A job key: exactly two spaces of indentation, then a name and a
-            // colon. Anything deeper belongs to the job's body.
-            const is_job_key = raw.len >= 3 and raw[0] == ' ' and raw[1] == ' ' and
-                raw[2] != ' ' and trimmed[trimmed.len - 1] == ':';
-            if (is_job_key) {
-                if (job_line != 0 and !job_has_timeout and count < out.len) {
-                    out[count] = job_line;
-                    count += 1;
+        } else if (in_jobs and trimmed.len != 0) {
+            const indent = indentOf(raw);
+            if (job_indent == null) {
+                // The first key under `jobs:` fixes the job level. A key at
+                // column zero ends the section.
+                if (indent == 0) {
+                    in_jobs = false;
+                } else {
+                    job_indent = indent;
                 }
-                job_line = line_no;
-                job_has_timeout = false;
-            } else if (job_line != 0 and !job_has_timeout) {
-                if (std.mem.indexOf(u8, trimmed, "timeout-minutes:") != null) job_has_timeout = true;
+            }
+            if (job_indent) |job_level| {
+                if (indent == job_level and trimmed[trimmed.len - 1] == ':') {
+                    // A new job key: the previous one must be bounded.
+                    if (count > 0 and !out[count - 1].has_timeout) {
+                        std.debug.print(
+                            "\n[S7] .github/workflows/ci.yml:{d} job '{s}' declares no timeout-minutes:\n" ++
+                                "      every job needs its own ceiling.\n",
+                            .{ out[count - 1].line, out[count - 1].name },
+                        );
+                        return error.JobWithoutTimeout;
+                    }
+                    if (count >= out.len) return error.TooManyWorkflowJobs;
+                    out[count] = .{
+                        .name = trimmed[0 .. trimmed.len - 1],
+                        .line = line_no,
+                        .has_timeout = false,
+                    };
+                    count += 1;
+                } else if (count > 0 and indent == job_level + 2 and
+                    std.mem.startsWith(u8, trimmed, "timeout-minutes:"))
+                {
+                    // A timeout at the job's own level bounds the job. A
+                    // step-level one (deeper) does not.
+                    out[count - 1].has_timeout = true;
+                }
             }
         }
 
         offset = next_offset;
     }
-    if (job_line != 0 and !job_has_timeout and count < out.len) {
-        out[count] = job_line;
-        count += 1;
+    if (count > 0 and !out[count - 1].has_timeout) {
+        std.debug.print(
+            "\n[S7] .github/workflows/ci.yml:{d} job '{s}' declares no timeout-minutes:\n" ++
+                "      every job needs its own ceiling.\n",
+            .{ out[count - 1].line, out[count - 1].name },
+        );
+        return error.JobWithoutTimeout;
     }
     return count;
 }
@@ -1065,33 +1061,32 @@ test "S7: the CI workflow pins the runner image and bounds every job" {
     const text = try readRepoFile(".github/workflows/ci.yml");
     defer testing.allocator.free(text);
 
-    var runners: [max_declared_runners]DeclaredRunner = undefined;
-    const declared = collectDeclaredRunners(text, &runners);
-    if (declared == 0) {
-        std.debug.print("\n[S7] .github/workflows/ci.yml declares no runner image\n", .{});
-        return error.NoJobFound;
-    }
-    for (runners[0..declared]) |runner| {
-        for (floating_runner_tags) |tag| {
-            if (!std.mem.eql(u8, runner.image, tag)) continue;
-            std.debug.print(
-                "\n[S7] .github/workflows/ci.yml:{d} declares the floating runner tag '{s}':\n" ++
-                    "      pin an explicit image (for example ubuntu-24.04) so the gate\n" ++
-                    "      cannot break because GitHub moved the image.\n",
-                .{ runner.line, tag },
-            );
-            return error.FloatingRunnerTag;
-        }
+    // A floating tag is forbidden ANYWHERE in the workflow, whatever shape
+    // declares it: a matrix list, a matrix mapping entry, an array-valued
+    // runs-on, or a value carrying a trailing comment. A tag named in a
+    // comment is refused too — the message says so — because "no floating
+    // tag in this file" is the contract the documented bump procedure
+    // relies on.
+    for (floating_runner_tags) |tag| {
+        if (std.mem.indexOf(u8, text, tag) == null) continue;
+        std.debug.print(
+            "\n[S7] .github/workflows/ci.yml mentions the floating runner tag '{s}':\n" ++
+                "      pin an explicit image (for example ubuntu-24.04) so the gate\n" ++
+                "      cannot break because GitHub moved the image. The tag must not\n" ++
+                "      appear in the file at all, not even in a comment.\n",
+            .{tag},
+        );
+        return error.FloatingRunnerTag;
     }
 
-    var jobless: [max_workflow_jobs]usize = undefined;
-    const without_timeout = collectJobsWithoutTimeout(text, &jobless);
-    if (without_timeout != 0) {
+    var jobs: [max_workflow_jobs]WorkflowJob = undefined;
+    const job_count = try collectWorkflowJobs(text, &jobs);
+    if (job_count == 0) {
         std.debug.print(
-            "\n[S7] .github/workflows/ci.yml:{d} declares a job with no timeout-minutes:\n" ++
-                "      every job needs its own ceiling.\n",
-            .{jobless[0]},
+            "\n[S7] .github/workflows/ci.yml declares no job the guard can read:\n" ++
+                "      a job the guard cannot see is a job it cannot bound.\n",
+            .{},
         );
-        return error.JobWithoutTimeout;
+        return error.NoJobFound;
     }
 }
