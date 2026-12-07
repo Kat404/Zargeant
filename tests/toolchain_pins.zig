@@ -910,3 +910,72 @@ test "S5: tools/local-ci.sh reports the mismatch and re-bakes the CI image" {
         return error.StaleImageGuardMissing;
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// S7 — the CI runner image and the per-job timeouts
+//
+// A floating runner tag (ubuntu-latest) lets GitHub change the environment
+// without the repo changing: the gate then breaks on its own, and nobody can
+// review or reproduce the image it broke on. And a job without a timeout can
+// hang for the whole runner budget (GitHub's default is 360 minutes).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The runner tags that float. GitHub may move them to a new image at any
+/// moment, without the repo changing.
+const floating_runner_tags = [_][]const u8{
+    "ubuntu-latest",
+    "macos-latest",
+    "windows-latest",
+};
+
+fn countOccurrences(text: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var offset: usize = 0;
+    while (std.mem.indexOfPos(u8, text, offset, needle)) |pos| {
+        count += 1;
+        offset = pos + needle.len;
+    }
+    return count;
+}
+
+test "S7: the CI workflow pins the runner image and bounds every job" {
+    const text = try readRepoFile(".github/workflows/ci.yml");
+    defer testing.allocator.free(text);
+
+    // Only the lines that DECLARE the runner matter: a floating tag named in
+    // a comment (this file's own documentation) is harmless, one in a
+    // `runs-on:` or a matrix `os:` is not.
+    var line_no: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        line_no += 1;
+        const declares_runner = std.mem.indexOf(u8, line, "runs-on:") != null or
+            std.mem.indexOf(u8, line, "os: [") != null;
+        if (!declares_runner) continue;
+        for (floating_runner_tags) |tag| {
+            if (std.mem.indexOf(u8, line, tag) == null) continue;
+            std.debug.print(
+                "\n[S7] .github/workflows/ci.yml:{d} declares the floating runner tag '{s}':\n" ++
+                    "      pin an explicit image (for example ubuntu-24.04) so the gate\n" ++
+                    "      cannot break because GitHub moved the image.\n",
+                .{ line_no, tag },
+            );
+            return error.FloatingRunnerTag;
+        }
+    }
+
+    const jobs = countOccurrences(text, "runs-on:");
+    if (jobs == 0) {
+        std.debug.print("\n[S7] .github/workflows/ci.yml declares no job\n", .{});
+        return error.NoJobFound;
+    }
+    const timeouts = countOccurrences(text, "timeout-minutes:");
+    if (timeouts < jobs) {
+        std.debug.print(
+            "\n[S7] .github/workflows/ci.yml declares {d} job(s) but only {d} timeout-minutes:\n" ++
+                "      every job needs its own ceiling.\n",
+            .{ jobs, timeouts },
+        );
+        return error.JobWithoutTimeout;
+    }
+}

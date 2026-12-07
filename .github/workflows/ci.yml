@@ -12,6 +12,12 @@ env:
 jobs:
   test:
     name: zig build test (${{ matrix.os }})
+    # The runner image is PINNED, never a floating tag: with ubuntu-latest,
+    # GitHub can change the environment without the repo changing and the
+    # gate breaks on its own (it did, on 2026-10-30). To move the image,
+    # change this line AND the guard in tests/toolchain_pins.zig (S7), and
+    # say why in odd/tasks/ci-pinned-runner-and-timeout.md.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -22,7 +28,7 @@ jobs:
         # section "Requirements" + roadmap/decisions id=192 confirm this
         # is intentional. macOS support is a roadmap follow-up (see
         # "logger-macos-port" + "sandbox-macos" rows in the project table).
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -58,7 +64,10 @@ jobs:
 
   strict-tdd:
     name: Strict TDD check (no production code without tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    # A grep over src/*.zig: minutes are plenty, and a hang must not eat the
+    # runner budget (the test job above runs the whole suite three times).
+    timeout-minutes: 10
     needs: test
     steps:
       - name: Checkout

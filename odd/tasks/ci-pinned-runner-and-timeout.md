@@ -1,0 +1,61 @@
+# CI — imagen de runner fijada y techo por job
+
+**Feature**: `ci-pinned-runner-and-timeout` (issue #66)
+**Mode**: ODD + Strict TDD (RED→GREEN)
+**Source-of-truth priority**: code > este doc. Si el código y el doc discrepan, el código gana y el doc se actualiza.
+**Branch**: `ci/pinned-runner-and-timeout` (desde `main` @ `4a2f026`)
+**Alcance**: el workflow de CI (`.github/workflows/ci.yml`), el guard que lo vigila (`tests/toolchain_pins.zig`) y la documentacion de la decision (`AGENTS.md` §10). **Fuera de alcance** (verbatim de la issue): *"Reestructurar el gate o el número de veces que corre la suite"* y el arreglo del sandbox (*"este issue solo elimina el disparador externo"*).
+**Runner**: `zig build test-toolchain-pins --summary all` (nuevo guard) + `zig build test-embedded --summary all` + gate `AGENTS.md` §10.
+
+## Goal
+
+Que el gate de CI **no se rompa solo** porque GitHub mueva una etiqueta de imagen, y que ningun job pueda colgarse consumiendo la hora del runner.
+
+## Context
+
+Verbatim de la issue #66:
+
+> El job de CI corre sobre `ubuntu-latest`, una etiqueta flotante. Cuando GitHub actualiza esa imagen, el entorno cambia **sin que el repo cambie** y el gate se rompe solo. Ya pasó: `main` lleva en rojo desde 2026-10-30 por un cambio de imagen, no por un cambio de código.
+
+> No hay `timeout-minutes` en ningún job → el techo efectivo es el default de GitHub (360 min).
+
+La causa raiz del rojo de octubre ya **esta corregida** (issue #64, PR #104): el diagnostico fail-closed permitio medir en el runner que `/usr/bin/cat` es un symlink a `/usr/lib/cargo/bin/coreutils` (fuera del arbol concedido) y que Landlock engancha la regla al inode final. Ese fix **tambien** demostro que el runner actual ejecuta la suite en verde. Este issue deja de depender de la imagen flotante.
+
+## Specs
+
+### S1 — Ninguna etiqueta de runner flotante
+
+Verbatim: *"Ningún `runs-on` del workflow usa una etiqueta flotante."*
+
+### S2 — Cada job declara `timeout-minutes`
+
+Verbatim: *"Cada job declara `timeout-minutes`."*
+
+### S3 — Un guard falla si vuelve una etiqueta flotante
+
+Verbatim: *"Un guard (test o paso de CI) falla si alguien vuelve a poner `ubuntu-latest` — en la línea de `tests/toolchain_pins.zig`, que ya pinea versiones."*
+
+### S4 — La decision esta documentada
+
+Verbatim: *"Documentar en `AGENTS.md` §10 (o en el `## Log` del feature doc) **por qué** la imagen está fijada y cómo se actualiza (es una decisión de entorno, no un detalle cosmético)."*
+
+## Tasks
+
+| # | Specs | Cambio | Ruta | Riesgo | Commit |
+|---|---|---|---|---|---|
+| T-1 | S3 | Guard nuevo en `tests/toolchain_pins.zig`: ninguna etiqueta flotante y un `timeout-minutes` por job (RED primero) | `tests/toolchain_pins.zig` | item 5 | pendiente |
+| T-2 | S1, S2 | Workflow: `ubuntu-24.04` explicito en los dos jobs + `timeout-minutes` por job | `.github/workflows/ci.yml` | item 5 | pendiente |
+| T-3 | S4 | Documentar **por que** la imagen esta fijada y **como** se actualiza | `AGENTS.md` | none | pendiente |
+| T-4 | — | Cierre: Log + commit final (lo hace el padre) | `odd/tasks/` | none | pendiente |
+
+**Riesgo**: item 5 (delivery or environment: CI). **Verificador independiente obligatorio** despues de los checks propios, ademas del review nativo RDD.
+
+**Trigger de writer**: T-1..T-3 son **una sola unidad de comportamiento** (una imagen fijada y vigilada) → un unico writer o inline; nunca dos en paralelo. Razon de la delegacion: ninguna; el padre lo hace inline (cambio pequeno y entendido, ~20 lineas).
+
+## Log
+
+**L1** (2026-12-07, verbatim del usuario) — "Mergea el #104 y #106 si es que ya no hay más comentarios de CodeRabbit (o de CI) por corregir y sigue procediendo mediante question tool" — y la decision que abrio este slice: *"Abrir las 3 advisories y seguir con #66 (Recomendado)"*.
+
+**L2** (2026-12-07) — Las 3 advisories del verificador se abrieron como issues del roadmap antes de este slice: **#107** (`438 pidfd_getfd` roba un fd de otro proceso), **#108** (la API moderna de mount y `clone3(CLONE_NEWUSER)` llegan a lo mismo que `mount`/`unshare` denegados) y **#109** (`allowed_net_endpoints` se declara pero nunca se consume: la red saliente no esta restringida). Con eso, el roadmap tiene 41 issues y este slice es la **#66**.
+
+**L3** (2026-12-07) — **RED del guard (antes de tocar el workflow)**: `zig build test-toolchain-pins --summary all` → `9 passed; 0 skipped; 1 failed` con `[S7] .github/workflows/ci.yml uses the floating runner tag 'ubuntu-latest'` → `FAIL (FloatingRunnerTag)`. Ojo: la primera version del guard buscaba la etiqueta en **todo** el fichero, asi que tambien la encontraba en el **comentario** que la nombra; el guard definitivo solo mira las lineas que **declaran** el runner (`runs-on:` o `os: [`), que es donde la etiqueta flotante es mortal. **GREEN**: `All 10 tests passed` tras fijar `os: [ubuntu-24.04]` y `runs-on: ubuntu-24.04` y anadir `timeout-minutes` (30 al job `test`, que corre la suite tres veces, y 10 al job `strict-tdd`, que es un grep). **Dientes probados por mutacion**: con `os: [ubuntu-latest]` de vuelta el guard falla con `[S7] .github/workflows/ci.yml:31 declares the floating runner tag 'ubuntu-latest'` → `FAIL (FloatingRunnerTag)`; restaurado, vuelve a `All 10 tests passed`. La segunda mitad del guard (un `timeout-minutes` por job) se cuenta contra el numero de `runs-on:` del workflow: el base tiene 2 jobs y 0 timeouts, asi que tambien falla sin la implementacion.
