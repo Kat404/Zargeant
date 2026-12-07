@@ -258,6 +258,14 @@ fn baseRules() []const sandbox_profile.PathRule {
         .{ .path = "/bin", .access = .{ .read = true, .execute = true } },
         .{ .path = "/usr/lib", .access = .{ .read = true, .execute = true } },
         .{ .path = "/lib", .access = .{ .read = true, .execute = true } },
+        // The ELF loader: the kernel opens it with FMODE_EXEC, so a jail
+        // that does not grant it cannot start ANY dynamically-linked tool.
+        // The candidates are OPTIONAL: the loader lives in a different
+        // place on every distribution (/lib64 on a Debian-style host,
+        // /usr/lib on an Arch-style one) and a host without any of them
+        // must still pass.
+        .{ .path = "/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/usr/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
     };
 }
 
@@ -388,7 +396,7 @@ test "S2: a jailed process that calls process_vm_readv dies with SIGSYS" {
     var path = CPath{};
     const fixture = fixturePath(&path);
 
-    var rules: [4]sandbox_profile.PathRule = undefined;
+    var rules: [6]sandbox_profile.PathRule = undefined;
     for (baseRules(), 0..) |rule, i| rules[i] = rule;
 
     const argv = [_][]const u8{fixture};
@@ -411,7 +419,7 @@ test "S2: a jailed process that calls process_vm_readv dies with SIGSYS" {
 test "S5: /bin/true still runs inside the sandbox" {
     if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
 
-    var rules: [4]sandbox_profile.PathRule = undefined;
+    var rules: [6]sandbox_profile.PathRule = undefined;
     for (baseRules(), 0..) |rule, i| rules[i] = rule;
 
     const argv = [_][]const u8{"/bin/true"};
@@ -423,7 +431,7 @@ test "S5: /bin/true still runs inside the sandbox" {
 test "S5: /bin/echo still writes its output inside the sandbox" {
     if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
 
-    var rules: [4]sandbox_profile.PathRule = undefined;
+    var rules: [6]sandbox_profile.PathRule = undefined;
     for (baseRules(), 0..) |rule, i| rules[i] = rule;
 
     const argv = [_][]const u8{ "/bin/echo", "PRESERVED" };
@@ -446,7 +454,7 @@ test "S5: a legitimate shell tool still runs and writes inside the sandbox" {
     var cmd = CPath{};
     const shell_cmd = cmd.format("echo RAN > {s}", .{marker_path});
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 

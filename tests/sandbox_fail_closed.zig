@@ -191,6 +191,14 @@ fn baseRules() []const sandbox_profile.PathRule {
         .{ .path = "/bin", .access = .{ .read = true, .execute = true } },
         .{ .path = "/usr/lib", .access = .{ .read = true, .execute = true } },
         .{ .path = "/lib", .access = .{ .read = true, .execute = true } },
+        // The ELF loader: the kernel opens it with FMODE_EXEC, so a jail
+        // that does not grant it cannot start ANY dynamically-linked tool.
+        // The candidates are OPTIONAL: the loader lives in a different
+        // place on every distribution (/lib64 on a Debian-style host,
+        // /usr/lib on an Arch-style one) and a host without any of them
+        // must still pass.
+        .{ .path = "/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/usr/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
     };
 }
 
@@ -230,10 +238,10 @@ test "T-1: a rule that cannot be applied aborts the child with 125 and one diagn
     _ = real.format("{s}/real", .{scratch.root.buf[0..scratch.root.len]});
     try writeFile(real.cstr(), "not a directory");
 
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = scratch.root.buf[0..scratch.root.len], .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = broken_rule, .access = .{ .read = true } };
+    rules[7] = .{ .path = broken_rule, .access = .{ .read = true } };
 
     const profile = profileOf(&rules);
 
@@ -336,7 +344,7 @@ test "T-2: the tool binary is executable through a symlinked directory" {
     try copyExecutable("/bin/true", tool.cstr());
     try makeSymLink("../out/true", real_tool.cstr());
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = link_dir, .access = .{ .read = true, .execute = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -379,7 +387,7 @@ test "T-3: the sandbox cannot execute a binary the declared policy does not auth
     try makeDir(other.cstr());
     try copyExecutable("/bin/true", tool.cstr());
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = scratch.root.buf[0..scratch.root.len], .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -565,6 +573,33 @@ test "T-3: the profile module reports a failed rule without writing to stdout or
     try testing.expectEqual(@as(usize, 0), stderr_len);
 }
 
+test "T-3: the base rules cover the ELF loader of every distribution" {
+    // The kernel opens the ELF interpreter with FMODE_EXEC, so a jail that
+    // does not grant EXECUTE on the loader's tree cannot start ANY
+    // dynamically-linked tool: the child dies with 127 before the tool
+    // runs. The loader lives in a different place on every distribution
+    // (/lib64 on a Debian-style host, /usr/lib on an Arch-style one), so
+    // every candidate must be covered by a granted rule.
+    const loaders = [_][]const u8{
+        "/usr/lib/ld-linux-x86-64.so.2",
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-x86_64.so.2",
+        "/lib/ld-musl-x86_64.so.1",
+    };
+    for (loaders) |loader| {
+        var covered = false;
+        for (baseRules()) |rule| {
+            if (!rule.access.execute) continue;
+            if (!std.mem.startsWith(u8, loader, rule.path)) continue;
+            // The rule's path must end on a path COMPONENT: "/lib" does not
+            // cover "/lib64/...".
+            if (loader.len == rule.path.len or loader[rule.path.len] == '/') covered = true;
+        }
+        try testing.expect(covered);
+    }
+}
+
 test "T-3: a rule path with an embedded NUL is rejected, not silently truncated" {
     // The applier only needs a ruleset (no seccomp).
     if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
@@ -658,7 +693,7 @@ test "T-3: an argument that is not NUL-terminated still reaches execve intact" {
     defer scratch.destroy();
     const root = scratch.root.buf[0..scratch.root.len];
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -912,10 +947,10 @@ test "V-R1 (S1/S2/S5): every errno class of an unappliable rule aborts with 125 
         // EACCES fixture: the mode-000 directory is traversable and the
         // missing child yields ENOENT instead.
         if (c.skip_on_dac_bypass and dacBypassEffective()) continue;
-        var rules: [6]sandbox_profile.PathRule = undefined;
+        var rules: [8]sandbox_profile.PathRule = undefined;
         rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
         for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-        rules[5] = .{ .path = c.path, .access = c.access };
+        rules[7] = .{ .path = c.path, .access = c.access };
 
         var m = VPath{};
         var cmd = VPath{};
@@ -952,10 +987,10 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
         // Same privileged-run caveat as in V-R1: with DAC bypass the
         // mode-000 fixture yields ENOENT, not EACCES.
         if (std.mem.eql(u8, c.name, "opt-eacces") and dacBypassEffective()) continue;
-        var rules: [6]sandbox_profile.PathRule = undefined;
+        var rules: [8]sandbox_profile.PathRule = undefined;
         rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
         for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-        rules[5] = .{ .path = c.path, .access = .{ .read = true }, .optional = true };
+        rules[7] = .{ .path = c.path, .access = .{ .read = true }, .optional = true };
 
         var m = VPath{};
         var cmd = VPath{};
@@ -965,10 +1000,10 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
 
     // The ONLY exception: optional + ENOENT. It is reported as `absent` and
     // the sandbox runs.
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = fx.missing.slice(), .access = .{ .read = true }, .optional = true };
+    rules[7] = .{ .path = fx.missing.slice(), .access = .{ .read = true }, .optional = true };
 
     var report: sandbox_profile.ApplyReport = undefined;
     const outcome = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &report);
@@ -978,7 +1013,7 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
             defer ruleset.deinit();
             try testing.expectEqual(rules.len, report.applied_count + report.absent_count);
             try testing.expectEqual(@as(usize, 1), report.absent_count);
-            try testing.expectEqual(sandbox_profile.RuleState.absent, report.stateAt(5));
+            try testing.expectEqual(sandbox_profile.RuleState.absent, report.stateAt(7));
         },
         .failed => return error.OptionalEnoentMustNotFail,
     }
@@ -1014,10 +1049,10 @@ test "V-R3 (S2): a failing rule whose path is 600 bytes long still prints ONE di
     _ = long.format("{s}", .{pad[0..n]});
     try testing.expectEqual(@as(usize, 600), long.len);
 
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = long.slice(), .access = .{ .read = true } };
+    rules[7] = .{ .path = long.slice(), .access = .{ .read = true } };
 
     var m = VPath{};
     var cmd = VPath{};
@@ -1051,7 +1086,7 @@ test "V-R4 (S2): a failing TOOL rule with a long argv[0] still prints ONE diagno
     _ = deep.format("{s}/{s}/{s}/{s}/loop", .{ root, c1[0..], c2[0..], c3[0..] });
     try makeSymLink(deep.cstr(), deep.cstr());
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -1083,7 +1118,7 @@ test "V-R5 (S1): exit 125 is distinguishable from 127 (execve) and from the tool
     defer scratch.destroy();
     const root = scratch.root.buf[0..scratch.root.len];
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -1197,10 +1232,10 @@ test "V-R8 (S2): a rule path with newline and carriage-return bytes still yields
     var nl = VPath{};
     const nl_path = nl.format("{s}/v-nl\na\rb", .{root});
 
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = nl_path, .access = .{ .read = true } };
+    rules[7] = .{ .path = nl_path, .access = .{ .read = true } };
 
     var m = VPath{};
     var cmd = VPath{};
@@ -1257,7 +1292,7 @@ test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE director
     try makeSymLink(tool.cstr(), link.cstr());
 
     // The declared policy grants NO execute on the tool's directory.
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 

@@ -24,16 +24,37 @@ const testing = std.testing;
 /// The effective allowlist the filter really installs.
 pub const effective_allow_syscalls = sandbox.effective_allow_syscalls;
 
-const abi_header_path = "/usr/include/asm/unistd_64.h";
-
 // =============================================================================
 // System ABI table (read at run time from the host header).
 // =============================================================================
 
+/// The kernel UAPI headers that carry the x86_64 syscall table, in the order
+/// the loader tries them. An Arch-style host keeps it under /usr/include/asm;
+/// a Debian-style one (the CI runner) under
+/// /usr/include/x86_64-linux-gnu/asm. The ground truth MUST run in CI, so
+/// every supported location is searched — not just the first one.
+const abi_header_paths = [_][]const u8{
+    "/usr/include/asm/unistd_64.h",
+    "/usr/include/x86_64-linux-gnu/asm/unistd_64.h",
+};
+
+/// The outcome of loading the system ABI table.
+const AbiState = enum {
+    /// No kernel UAPI header on this host: the guards cannot resolve the
+    /// syscall names, so they SKIP.
+    absent,
+    /// The header was read and holds usable records.
+    loaded,
+    /// The header was read but holds NO usable record (or the table
+    /// overflowed its capacity). This is a FAILURE, never a skip: a guard
+    /// that skips here would run NO blacklist check at all.
+    malformed,
+};
+
 const AbiEntry = struct { name: [32]u8 = undefined, len: u8 = 0, nr: u32 = 0 };
 var abi: [512]AbiEntry = undefined;
 var abi_len: usize = 0;
-var abi_loaded = false;
+var abi_state: ?AbiState = null;
 var file_buf: [2 * 1024 * 1024]u8 = undefined;
 
 fn readAllFd(fd: i32, buf: []u8) usize {
@@ -62,30 +83,63 @@ fn readFileBytes(path: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..readAllFd(fd, buf)];
 }
 
-fn loadAbi() bool {
-    if (abi_loaded) return abi_len > 0;
-    const src = readFileBytes(abi_header_path, &file_buf) orelse return false;
-    abi_len = 0;
-    var lines = std.mem.splitScalar(u8, src, '\n');
-    while (lines.next()) |line| {
-        const prefix = "#define __NR_";
-        if (!std.mem.startsWith(u8, line, prefix)) continue;
-        var rest = line[prefix.len..];
-        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
-        const name = rest[0..sp];
-        rest = rest[sp..];
-        const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
-        const nr = std.fmt.parseInt(u32, std.mem.trim(u8, rest[sp2..], " \t\r"), 10) catch continue;
-        if (abi_len >= abi.len) return false;
-        const e = &abi[abi_len];
-        if (name.len > e.name.len) return false;
-        @memcpy(e.name[0..name.len], name);
-        e.len = @intCast(name.len);
-        e.nr = nr;
-        abi_len += 1;
+/// The ABI table of THIS host, cached. `absent` means the host has no
+/// kernel UAPI header (the guards skip); `malformed` means the header is
+/// there but unusable (the guards FAIL).
+fn loadAbi() AbiState {
+    if (abi_state) |s| return s;
+    const state = loadAbiFrom(&abi_header_paths);
+    abi_state = state;
+    return state;
+}
+
+/// Load the table from the first readable header of `paths`.
+///
+/// The parsed table is published to the globals ONLY when it is usable, so a
+/// probe with a broken header cannot corrupt the table the guards read.
+fn loadAbiFrom(paths: []const []const u8) AbiState {
+    var local: [512]AbiEntry = undefined;
+    var local_len: usize = 0;
+    for (paths) |path| {
+        const src = readFileBytes(path, &file_buf) orelse continue;
+        local_len = 0;
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |line| {
+            const prefix = "#define __NR_";
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            var rest = line[prefix.len..];
+            const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+            const name = rest[0..sp];
+            rest = rest[sp..];
+            const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+            const nr = std.fmt.parseInt(u32, std.mem.trim(u8, rest[sp2..], " \t\r"), 10) catch continue;
+            if (local_len >= local.len) return .malformed; // the table overflowed
+            const e = &local[local_len];
+            if (name.len > e.name.len) return .malformed;
+            @memcpy(e.name[0..name.len], name);
+            e.len = @intCast(name.len);
+            e.nr = nr;
+            local_len += 1;
+        }
+        if (local_len == 0) return .malformed; // the header yields no record
+        @memcpy(abi[0..local_len], local[0..local_len]);
+        abi_len = local_len;
+        return .loaded;
     }
-    abi_loaded = true;
-    return abi_len > 0;
+    return .absent; // no header on this host
+}
+
+/// What an ABI-dependent guard must do with the loaded table: SKIP when the
+/// host has no header at all, FAIL when the header is there but unusable
+/// (skipping there would run no blacklist check), RUN otherwise.
+const Gate = enum { skip, fail, run };
+
+fn gateOf(state: AbiState) Gate {
+    return switch (state) {
+        .absent => .skip,
+        .malformed => .fail,
+        .loaded => .run,
+    };
 }
 
 fn abiNumber(name: []const u8) ?u32 {
@@ -184,6 +238,60 @@ fn arrayBody(source: []const u8, header: []const u8) ?[]const u8 {
 }
 
 // =============================================================================
+// The loader itself: where the ground truth comes from, and when a guard may
+// skip.
+// =============================================================================
+
+test "the ABI loader searches every supported header location" {
+    // The ground truth must actually RUN in CI: the GitHub runner has no
+    // /usr/include/asm/unistd_64.h and keeps the header under
+    // /usr/include/x86_64-linux-gnu/asm. A loader that only knows the first
+    // path would skip every ABI guard there.
+    var has_arch = false;
+    var has_debian = false;
+    for (abi_header_paths) |path| {
+        if (std.mem.eql(u8, path, "/usr/include/asm/unistd_64.h")) has_arch = true;
+        if (std.mem.eql(u8, path, "/usr/include/x86_64-linux-gnu/asm/unistd_64.h")) has_debian = true;
+    }
+    try testing.expect(has_arch);
+    try testing.expect(has_debian);
+}
+
+test "the ABI loader skips only when NO header is available" {
+    // A location that does not exist -> no header -> the guards SKIP.
+    try testing.expectEqual(AbiState.absent, loadAbiFrom(&.{"/nonexistent/zargeant/asm/unistd_64.h"}));
+}
+
+test "an ABI-dependent guard SKIPS only when the header is ABSENT" {
+    // The teeth of the gate: a host with no header skips (the guard cannot
+    // resolve the names), a host with a BROKEN header FAILS (skipping there
+    // would run no blacklist check at all).
+    try testing.expectEqual(Gate.skip, gateOf(.absent));
+    try testing.expectEqual(Gate.fail, gateOf(.malformed));
+    try testing.expectEqual(Gate.run, gateOf(.loaded));
+}
+
+test "the ABI loader FAILS a header that yields no usable record" {
+    // A header that EXISTS but carries no `#define __NR_` line is broken:
+    // skipping there would run NO blacklist check at all. The scratch file
+    // lives outside the worktree and is removed on teardown.
+    var path_buf: [128]u8 = undefined;
+    const written = std.fmt.bufPrint(&path_buf, "/tmp/zargeant-sandbox-abi-{d}-garbage.h", .{std.os.linux.getpid()}) catch unreachable;
+    path_buf[written.len] = 0;
+    const path: [*:0]const u8 = @ptrCast(path_buf[0 .. written.len + 1].ptr);
+    defer _ = std.os.linux.unlink(path);
+
+    const raw_fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (raw_fd >= 0x8000_0000_0000_0000) return error.ScratchCreateFailed;
+    const fd: i32 = @intCast(raw_fd);
+    defer _ = std.os.linux.close(fd);
+    const garbage = "#define SOMETHING_ELSE 1\n/* no syscall record here */\n";
+    _ = std.os.linux.write(fd, garbage.ptr, garbage.len);
+
+    try testing.expectEqual(AbiState.malformed, loadAbiFrom(&.{path[0..written.len]}));
+}
+
+// =============================================================================
 // S1
 // =============================================================================
 
@@ -191,7 +299,13 @@ test "S1: no blacklisted syscall is in the effective allowlist (numbers resolved
     // A host without the kernel UAPI headers cannot resolve the syscall
     // names: SKIP, never fail. The baseline tree had no such dependency and
     // the gate must stay green on a minimal image (the CI base is Alpine).
-    if (!loadAbi()) return error.SkipZigTest;
+    // A header that IS there but unusable is a FAILURE: skipping there
+    // would run no blacklist check at all.
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
     for (blacklist_names) |name| {
         const nr = abiNumber(name) orelse {
             std.debug.print("system ABI table has no {s}\n", .{name});
@@ -210,7 +324,13 @@ test "S1: every effective-allowlist number exists in the system ABI table (no AB
     // A host without the kernel UAPI headers cannot resolve the syscall
     // names: SKIP, never fail. The baseline tree had no such dependency and
     // the gate must stay green on a minimal image (the CI base is Alpine).
-    if (!loadAbi()) return error.SkipZigTest;
+    // A header that IS there but unusable is a FAILURE: skipping there
+    // would run no blacklist check at all.
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
     // Non-vacuity: the allowlist is not empty.
     try testing.expect(effective_allow_syscalls.len >= 300);
     for (effective_allow_syscalls) |nr| {
@@ -229,7 +349,13 @@ test "S4: sandbox_profile.default() deny-list covers every blacklisted syscall" 
     // A host without the kernel UAPI headers cannot resolve the syscall
     // names: SKIP, never fail. The baseline tree had no such dependency and
     // the gate must stay green on a minimal image (the CI base is Alpine).
-    if (!loadAbi()) return error.SkipZigTest;
+    // A header that IS there but unusable is a FAILURE: skipping there
+    // would run no blacklist check at all.
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
     const denied = sandbox.sandbox_profile.default().denied_syscalls;
     for (blacklist_names) |name| {
         const nr = abiNumber(name) orelse return error.AbiTableMissingSyscall;
@@ -248,7 +374,13 @@ test "S4: TOOLS_PROFILE deny-list covers every blacklisted syscall" {
     // A host without the kernel UAPI headers cannot resolve the syscall
     // names: SKIP, never fail. The baseline tree had no such dependency and
     // the gate must stay green on a minimal image (the CI base is Alpine).
-    if (!loadAbi()) return error.SkipZigTest;
+    // A header that IS there but unusable is a FAILURE: skipping there
+    // would run no blacklist check at all.
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
     const denied = runtime.TOOLS_PROFILE.denied_syscalls;
     for (blacklist_names) |name| {
         const nr = abiNumber(name) orelse return error.AbiTableMissingSyscall;
@@ -271,7 +403,13 @@ test "S3: every per-entry comment of both deny-lists names the syscall the numbe
     // A host without the kernel UAPI headers cannot resolve the syscall
     // names: SKIP, never fail. The baseline tree had no such dependency and
     // the gate must stay green on a minimal image (the CI base is Alpine).
-    if (!loadAbi()) return error.SkipZigTest;
+    // A header that IS there but unusable is a FAILURE: skipping there
+    // would run no blacklist check at all.
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
     var numbers: [128]u32 = undefined;
     var comments: [128]CommentEntry = undefined;
 

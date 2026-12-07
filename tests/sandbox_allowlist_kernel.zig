@@ -18,12 +18,44 @@ const sandbox_profile = sandbox.sandbox_profile;
 
 const testing = std.testing;
 const SIGSYS: u32 = @backingInt(std.os.linux.SIG.SYS);
-const abi_header_path = "/usr/include/asm/unistd_64.h";
+
+/// The kernel UAPI headers that carry the x86_64 syscall table, in the order
+/// the loader tries them: an Arch-style host keeps it under /usr/include/asm,
+/// a Debian-style one (the CI runner) under
+/// /usr/include/x86_64-linux-gnu/asm. Every supported location is searched:
+/// the ground truth must RUN in CI, not skip there.
+const abi_header_paths = [_][]const u8{
+    "/usr/include/asm/unistd_64.h",
+    "/usr/include/x86_64-linux-gnu/asm/unistd_64.h",
+};
+
+/// The outcome of loading the system ABI table.
+const AbiState = enum {
+    /// No kernel UAPI header on this host: the guards cannot resolve the
+    /// syscall names, so they SKIP.
+    absent,
+    /// The header was read and holds usable records.
+    loaded,
+    /// The header was read but holds NO usable record (or the table
+    /// overflowed): a FAILURE, never a skip.
+    malformed,
+};
+
+/// What an ABI-dependent guard must do with the loaded table.
+const Gate = enum { skip, fail, run };
+
+fn gateOf(state: AbiState) Gate {
+    return switch (state) {
+        .absent => .skip,
+        .malformed => .fail,
+        .loaded => .run,
+    };
+}
 
 const AbiEntry = struct { name: [32]u8 = undefined, len: u8 = 0, nr: u32 = 0 };
 var abi: [512]AbiEntry = undefined;
 var abi_len: usize = 0;
-var abi_loaded = false;
+var abi_state: ?AbiState = null;
 var file_buf: [64 * 1024]u8 = undefined;
 
 fn readFileBytes(path: []const u8, buf: []u8) ?[]const u8 {
@@ -38,30 +70,47 @@ fn readFileBytes(path: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..readAllFd(fd, buf)];
 }
 
-fn loadAbi() bool {
-    if (abi_loaded) return abi_len > 0;
-    const src = readFileBytes(abi_header_path, &file_buf) orelse return false;
-    abi_len = 0;
-    var lines = std.mem.splitScalar(u8, src, '\n');
-    while (lines.next()) |line| {
-        const prefix = "#define __NR_";
-        if (!std.mem.startsWith(u8, line, prefix)) continue;
-        var rest = line[prefix.len..];
-        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
-        const name = rest[0..sp];
-        rest = rest[sp..];
-        const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
-        const nr = std.fmt.parseInt(u32, std.mem.trim(u8, rest[sp2..], " \t\r"), 10) catch continue;
-        if (abi_len >= abi.len) return false;
-        const e = &abi[abi_len];
-        if (name.len > e.name.len) return false;
-        @memcpy(e.name[0..name.len], name);
-        e.len = @intCast(name.len);
-        e.nr = nr;
-        abi_len += 1;
+/// The ABI table of THIS host, cached.
+fn loadAbi() AbiState {
+    if (abi_state) |s| return s;
+    const state = loadAbiFrom(&abi_header_paths);
+    abi_state = state;
+    return state;
+}
+
+/// Load the table from the first readable header of `paths`. The parsed
+/// table is published to the globals ONLY when it is usable, so a probe
+/// with a broken header cannot corrupt the table the guards read.
+fn loadAbiFrom(paths: []const []const u8) AbiState {
+    var local: [512]AbiEntry = undefined;
+    var local_len: usize = 0;
+    for (paths) |path| {
+        const src = readFileBytes(path, &file_buf) orelse continue;
+        local_len = 0;
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        while (lines.next()) |line| {
+            const prefix = "#define __NR_";
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            var rest = line[prefix.len..];
+            const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+            const name = rest[0..sp];
+            rest = rest[sp..];
+            const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+            const nr = std.fmt.parseInt(u32, std.mem.trim(u8, rest[sp2..], " \t\r"), 10) catch continue;
+            if (local_len >= local.len) return .malformed; // the table overflowed
+            const e = &local[local_len];
+            if (name.len > e.name.len) return .malformed;
+            @memcpy(e.name[0..name.len], name);
+            e.len = @intCast(name.len);
+            e.nr = nr;
+            local_len += 1;
+        }
+        if (local_len == 0) return .malformed; // the header yields no record
+        @memcpy(abi[0..local_len], local[0..local_len]);
+        abi_len = local_len;
+        return .loaded;
     }
-    abi_loaded = true;
-    return abi_len > 0;
+    return .absent; // no header on this host
 }
 
 fn abiNumber(name: []const u8) ?u32 {
@@ -152,6 +201,14 @@ fn baseRules() []const sandbox_profile.PathRule {
         .{ .path = "/bin", .access = .{ .read = true, .execute = true } },
         .{ .path = "/usr/lib", .access = .{ .read = true, .execute = true } },
         .{ .path = "/lib", .access = .{ .read = true, .execute = true } },
+        // The ELF loader: the kernel opens it with FMODE_EXEC, so a jail
+        // that does not grant it cannot start ANY dynamically-linked tool.
+        // The candidates are OPTIONAL: the loader lives in a different
+        // place on every distribution (/lib64 on a Debian-style host,
+        // /usr/lib on an Arch-style one) and a host without any of them
+        // must still pass.
+        .{ .path = "/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/usr/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
     };
 }
 
@@ -175,8 +232,13 @@ fn spawnJailed(rules: []const sandbox_profile.PathRule, argv: []const []const u8
         null,
     );
     defer sub.deinit();
+    // READ FIRST, WAIT AFTER: the map must be drained WHILE the fixture
+    // runs. Waiting first deadlocks when the map does not fit in the pipe
+    // (a user over pipe-user-pages-soft gets ONE-PAGE pipes): the child
+    // blocks on write and the parent blocks in wait.
+    const len = readAllFd(sub.stdout_fd, &jail_out);
     const status = try sub.wait();
-    return .{ .status = status, .out_len = readAllFd(sub.stdout_fd, &jail_out) };
+    return .{ .status = status, .out_len = len };
 }
 
 /// Run the fixture OUTSIDE the sandbox (control).
@@ -200,8 +262,16 @@ fn runOutside(argv: *Argv) !Observed {
     const len = readAllFd(pipe_fds[0], &ctrl_out);
     _ = std.os.linux.close(pipe_fds[0]);
     var status: i32 = 0;
-    const rc = std.os.linux.wait4(@intCast(pid), &status, 0, null);
-    if (rc >= std.math.maxInt(usize) - 4095) return error.WaitFailed;
+    while (true) {
+        const rc = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+        if (rc >= std.math.maxInt(usize) - 4095) {
+            // A raw syscall return encodes -errno as a huge usize.
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            return error.WaitFailed;
+        }
+        break;
+    }
     return .{ .status = @bitCast(status), .out_len = len };
 }
 
@@ -233,12 +303,40 @@ fn verdictOf(map: []const u8, nr: u32) ?Verdict {
     return null;
 }
 
+/// The syscall numbers the guards need, comma separated: every blacklisted
+/// syscall, every legitimate one and the ABI hole. The fixture probes
+/// EXACTLY this list: a sweep of every number from 0 to 511 calls syscalls
+/// that CHANGE THE HOST (fchmod(0, 0) strips the permissions of the
+/// inherited stdin, fchown changes the owner of the caller's file) and a
+/// test must not leave that mess behind.
+fn probeList(buf: []u8) ![]const u8 {
+    var len: usize = 0;
+    for (blacklist_names) |name| {
+        const nr = abiNumber(name) orelse return error.AbiTableMissingSyscall;
+        try appendNr(buf, &len, nr);
+    }
+    for (must_be_allowed) |name| {
+        const nr = abiNumber(name) orelse return error.AbiTableMissingSyscall;
+        try appendNr(buf, &len, nr);
+    }
+    try appendNr(buf, &len, abi_hole);
+    return buf[0..len];
+}
+
+/// Append one number to the comma separated list.
+fn appendNr(buf: []u8, len: *usize, nr: u32) !void {
+    const s = try std.fmt.bufPrint(buf[len.*..], "{s}{d}", .{ if (len.* == 0) "" else ",", nr });
+    len.* += s.len;
+}
+
 /// The fixture's argv. The storage MUST live in the CALLER's frame: an
 /// `Argv` returned BY VALUE leaves `items[0]` pointing into this function's
 /// dead stack frame, and the next call (`spawnJailed`) overwrites it — the
 /// child then execs a garbage path and exits 127 (measured, not theorised).
-fn fixtureArgv(argv: *Argv) !void {
+fn fixtureArgv(argv: *Argv, list_buf: []u8) !void {
+    const list = try probeList(list_buf);
     try argv.add(build_options.syscall_matrix_fixture);
+    try argv.add(list);
 }
 
 test "S2: the jail denies EVERY blacklisted syscall with SIGSYS and keeps the legitimate ones" {
@@ -246,18 +344,24 @@ test "S2: the jail denies EVERY blacklisted syscall with SIGSYS and keeps the le
     // A host without the kernel UAPI headers cannot resolve the syscall
     // names: SKIP, never fail. The baseline tree had no such dependency and
     // the gate must stay green on a minimal image (the CI base is Alpine).
-    if (!loadAbi()) return error.SkipZigTest;
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
 
+    var list_buf: [512]u8 = undefined;
     var argv = Argv{};
-    try fixtureArgv(&argv);
+    try fixtureArgv(&argv, &list_buf);
     const jailed = try spawnJailed(baseRules(), argv.slice());
     try testing.expect(std.os.linux.W.IFEXITED(jailed.status));
     try testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(jailed.status));
     const map = jail_out[0..jailed.out_len];
 
     // Control OUTSIDE the jail: the same syscalls are REACHED.
+    var ctrl_list_buf: [512]u8 = undefined;
     var ctrl_argv = Argv{};
-    try fixtureArgv(&ctrl_argv);
+    try fixtureArgv(&ctrl_argv, &ctrl_list_buf);
     const control = try runOutside(&ctrl_argv);
     try testing.expect(std.os.linux.W.IFEXITED(control.status));
     const ctrl_map = ctrl_out[0..control.out_len];
@@ -315,8 +419,15 @@ test "S5: /bin/true, /bin/echo and /bin/sh still run inside the sandbox" {
 test "policy: a jailed probe of an ABI hole dies with SIGSYS while the same number outside the jail answers ENOSYS" {
     if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
 
+    switch (gateOf(loadAbi())) {
+        .skip => return error.SkipZigTest,
+        .fail => return error.AbiTableMalformed,
+        .run => {},
+    }
+
+    var list_buf: [512]u8 = undefined;
     var argv = Argv{};
-    try fixtureArgv(&argv);
+    try fixtureArgv(&argv, &list_buf);
     const jailed = try spawnJailed(baseRules(), argv.slice());
     const v = verdictOf(jail_out[0..jailed.out_len], abi_hole) orelse return error.NoVerdict;
     if (!v.denied_by_filter) {
@@ -324,8 +435,9 @@ test "policy: a jailed probe of an ABI hole dies with SIGSYS while the same numb
         return error.HoleNotDenied;
     }
 
+    var ctrl_list_buf: [512]u8 = undefined;
     var ctrl_argv = Argv{};
-    try fixtureArgv(&ctrl_argv);
+    try fixtureArgv(&ctrl_argv, &ctrl_list_buf);
     const control = try runOutside(&ctrl_argv);
     const c = verdictOf(ctrl_out[0..control.out_len], abi_hole) orelse return error.NoVerdict;
     if (!c.reached or c.errno != ENOSYS) {

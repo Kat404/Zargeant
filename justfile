@@ -131,6 +131,9 @@ test-sandbox-allowlist-abi:
     zig build test-sandbox-allowlist-abi --summary all
 
 # Run tests/sandbox_allowlist_kernel.zig (the kernel's verdict from inside the jail)
+# The fixture probes ONLY the syscall numbers the guards need: a sweep of every
+# number from 0 to 511 calls syscalls that CHANGE THE HOST (fchmod on the
+# inherited stdin, msgget, chown), and a test must not leave that behind.
 test-sandbox-allowlist-kernel:
     zig build test-sandbox-allowlist-kernel --summary all
 

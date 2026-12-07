@@ -501,7 +501,11 @@ pub const Sandbox = struct {
         // hits this restriction. Solution: fork, then buildFromProfile in
         // the child so the same thread both creates AND applies the ruleset.
         const pid = std.os.linux.fork();
-        if (pid == std.math.maxInt(usize)) {
+        if (pid >= std.math.maxInt(usize) - 4095) {
+            // A raw syscall return encodes -errno as a huge usize. The old
+            // check compared against maxInt(usize), which only matches errno
+            // 1 (EPERM): every other fork failure produced a bogus pid and
+            // the parent reported WaitpidFailed instead of ForkFailed.
             return error.ForkFailed;
         }
 
@@ -1067,13 +1071,20 @@ fn diagOnAlarm(sig: std.os.linux.SIG) callconv(.c) void {
     _ = sig;
 }
 
-test "writeDiagnostic retries the write after an EINTR instead of losing the line" {
-    // A pipe whose buffer is FULL: the write blocks until the reader
-    // drains it. A SIGALRM (no SA_RESTART) interrupts the blocked write
-    // with EINTR — a single write loses the line, the retry writes it
-    // once the reader drains.
+/// The diagnostic-write probe's setup: a pipe whose buffer is FULL plus the
+/// reader child that drains it.
+///
+/// A FAILED fork is an ERROR, never a silent fall-through: with no reader,
+/// the write to the full blocking pipe blocks FOREVER — the bounded
+/// attempt count cannot stop a blocked syscall, so the whole test suite
+/// would hang instead of failing.
+fn diagProbeSetup() !struct { pid: i32, fds: [2]i32 } {
     var fds: [2]i32 = undefined;
     if (std.os.linux.pipe(&fds) != 0) return error.PipeFailed;
+    errdefer {
+        _ = std.os.linux.close(fds[0]);
+        _ = std.os.linux.close(fds[1]);
+    }
 
     // Fill the pipe (non-blocking, so the fill cannot block).
     const nonblock = @as(u32, @bitCast(std.os.linux.O{ .NONBLOCK = true }));
@@ -1096,6 +1107,11 @@ test "writeDiagnostic retries the write after an EINTR instead of losing the lin
     // arrived (exit 0 = the line arrived, 2 = EOF without it). It waits a
     // moment so the alarm fires while the parent is blocked in write(2).
     const pid = std.os.linux.fork();
+    if (pid >= std.math.maxInt(usize) - 4095) {
+        // fork failed (EAGAIN: the process quota is exhausted). There is NO
+        // reader, so the write to the full pipe would block forever.
+        return error.ForkFailed;
+    }
     if (pid == 0) {
         // The reader holds NO write end: the parent closing its own copy
         // is what makes the reader see EOF (otherwise the reader would
@@ -1126,6 +1142,17 @@ test "writeDiagnostic retries the write after an EINTR instead of losing the lin
         // EOF without the line: the diagnostic was LOST.
         std.os.linux.exit_group(2);
     }
+    return .{ .pid = @intCast(pid), .fds = fds };
+}
+
+test "writeDiagnostic retries the write after an EINTR instead of losing the line" {
+    // A pipe whose buffer is FULL: the write blocks until the reader
+    // drains it. A SIGALRM (no SA_RESTART) interrupts the blocked write
+    // with EINTR — a single write loses the line, the retry writes it
+    // once the reader drains.
+    const probe = try diagProbeSetup();
+    defer _ = std.os.linux.close(probe.fds[0]);
+    const fds = probe.fds;
 
     // fd 2 becomes the pipe's write end.
     const saved_stderr: i32 = @intCast(std.os.linux.dup(2));
@@ -1159,10 +1186,37 @@ test "writeDiagnostic retries the write after an EINTR instead of losing the lin
     _ = std.os.linux.close(fds[1]);
 
     var status: i32 = 0;
-    _ = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+    _ = std.os.linux.wait4(probe.pid, &status, 0, null);
     const raw: u32 = @bitCast(status);
 
     // The reader saw the line: the retry wrote it after the EINTR.
     try testing.expect(std.os.linux.W.IFEXITED(raw));
     try testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(raw));
+}
+
+test "the diagnostic probe FAILS fast when fork() fails (no reader => no blocked write)" {
+    // RLIMIT_NPROC = 0 makes fork(2) fail with EAGAIN for a non-root uid
+    // (the process quota is exhausted). The probe must FAIL there: with no
+    // reader, the write to the full blocking pipe would hang the whole
+    // test suite instead of failing.
+    var saved = std.os.linux.rlimit{ .cur = 0, .max = 0 };
+    _ = std.os.linux.getrlimit(.NPROC, &saved);
+    // Only the SOFT limit goes to zero: lowering the HARD limit too would
+    // make the restore impossible for a non-root uid (it cannot raise it
+    // back), and every later fork/thread of the suite would fail.
+    const zero = std.os.linux.rlimit{ .cur = 0, .max = saved.max };
+    const rc = std.os.linux.setrlimit(.NPROC, &zero);
+    defer _ = std.os.linux.setrlimit(.NPROC, &saved);
+    if (rc != 0) return error.SkipZigTest; // the limit cannot be set here
+
+    const outcome = diagProbeSetup();
+    if (outcome) |probe| {
+        // The limit was NOT enforced (a root uid): the fork succeeded, so
+        // there is nothing to assert here.
+        _ = std.os.linux.close(probe.fds[0]);
+        _ = std.os.linux.close(probe.fds[1]);
+        return error.SkipZigTest;
+    } else |err| {
+        try testing.expectEqual(error.ForkFailed, err);
+    }
 }
