@@ -191,6 +191,14 @@ fn baseRules() []const sandbox_profile.PathRule {
         .{ .path = "/bin", .access = .{ .read = true, .execute = true } },
         .{ .path = "/usr/lib", .access = .{ .read = true, .execute = true } },
         .{ .path = "/lib", .access = .{ .read = true, .execute = true } },
+        // The ELF loader: the kernel opens it with FMODE_EXEC, so a jail
+        // that does not grant it cannot start ANY dynamically-linked tool.
+        // The candidates are OPTIONAL: the loader lives in a different
+        // place on every distribution (/lib64 on a Debian-style host,
+        // /usr/lib on an Arch-style one) and a host without any of them
+        // must still pass.
+        .{ .path = "/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
+        .{ .path = "/usr/lib64", .access = .{ .read = true, .execute = true }, .optional = true },
     };
 }
 
@@ -209,9 +217,12 @@ fn profileOf(rules: []const sandbox_profile.PathRule) sandbox_profile.Profile {
 // =============================================================================
 
 test "T-1: a rule that cannot be applied aborts the child with 125 and one diagnostic line" {
-    // Landlock must exist for the ruleset to be created at all. The seccomp
-    // filter is NOT required: the rule failure happens before it.
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // Landlock must EXIST for the ruleset to be created at all: the gate is
+    // the ability to create a ruleset, NOT the kernel version (a container
+    // can run a 5.13+ kernel and still refuse landlock_create_ruleset).
+    // The seccomp filter is NOT required: the rule failure happens before
+    // it.
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
 
     var scratch = Scratch{};
     try scratch.create();
@@ -227,10 +238,10 @@ test "T-1: a rule that cannot be applied aborts the child with 125 and one diagn
     _ = real.format("{s}/real", .{scratch.root.buf[0..scratch.root.len]});
     try writeFile(real.cstr(), "not a directory");
 
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = scratch.root.buf[0..scratch.root.len], .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = broken_rule, .access = .{ .read = true } };
+    rules[7] = .{ .path = broken_rule, .access = .{ .read = true } };
 
     const profile = profileOf(&rules);
 
@@ -295,7 +306,10 @@ test "T-1: a rule that cannot be applied aborts the child with 125 and one diagn
 // =============================================================================
 
 test "T-2: the tool binary is executable through a symlinked directory" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The tool must RUN to completion, so the child needs BOTH filters
+    // (Landlock + a working seccomp install): without seccomp the child
+    // aborts with 123 and the test would measure the environment.
+    if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
 
     var scratch = Scratch{};
     try scratch.create();
@@ -306,11 +320,17 @@ test "T-2: the tool binary is executable through a symlinked directory" {
     var out = CPath{};
     var tool = CPath{};
     var real_tool = CPath{};
+    var argv0 = CPath{};
     const link_dir = link.format("{s}/link", .{scratch.root.buf[0..scratch.root.len]});
     // The basename matters: on BusyBox images the executable picks the
     // applet from the basename of argv[0], so a fixture named "tool" would
     // exit 127 with "applet not found" instead of running.
-    const real_tool_path = real_tool.format("{s}/real/true", .{scratch.root.buf[0..scratch.root.len]});
+    _ = real_tool.format("{s}/real/true", .{scratch.root.buf[0..scratch.root.len]});
+    // argv[0] goes through the DIRECTORY symlink (link -> real) AND the
+    // executable symlink (real/true -> ../out/true): one launch, both
+    // resolutions. Passing real/true would never traverse the directory
+    // symlink at all.
+    const argv0_path = argv0.format("{s}/true", .{link_dir});
 
     // The DECLARED directory is a symlink to the real one, and the binary
     // under it is a symlink to a binary that lives OUTSIDE the declared
@@ -324,13 +344,13 @@ test "T-2: the tool binary is executable through a symlinked directory" {
     try copyExecutable("/bin/true", tool.cstr());
     try makeSymLink("../out/true", real_tool.cstr());
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = link_dir, .access = .{ .read = true, .execute = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
     const profile = profileOf(&rules);
 
-    const argv = [_][]const u8{real_tool_path};
+    const argv = [_][]const u8{argv0_path};
     var sub = try sandbox.Sandbox.spawnToolSubprocess(
         testing.allocator,
         profile,
@@ -352,7 +372,8 @@ test "T-2: the tool binary is executable through a symlinked directory" {
 // =============================================================================
 
 test "T-3: the sandbox cannot execute a binary the declared policy does not authorize" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The shell must RUN, so the child needs both filters.
+    if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
 
     var scratch = Scratch{};
     try scratch.create();
@@ -366,7 +387,7 @@ test "T-3: the sandbox cannot execute a binary the declared policy does not auth
     try makeDir(other.cstr());
     try copyExecutable("/bin/true", tool.cstr());
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = scratch.root.buf[0..scratch.root.len], .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -407,7 +428,8 @@ test "T-3: the sandbox cannot execute a binary the declared policy does not auth
 }
 
 test "T-3: a rule that does not get applied is reported as data, not skipped in silence" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The applier only needs a ruleset (no seccomp).
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
 
     var scratch = Scratch{};
     try scratch.create();
@@ -440,7 +462,8 @@ test "T-3: a rule that does not get applied is reported as data, not skipped in 
 }
 
 test "T-3: the applied policy is the declared policy (declared == applied)" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The applier only needs a ruleset (no seccomp).
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
 
     var scratch = Scratch{};
     try scratch.create();
@@ -487,7 +510,8 @@ test "T-3: the profile module reports a failed rule without writing to stdout or
     // by the sandbox's CHILD path, not by the profile applier. Capture both
     // standard streams around the call and assert the diagnostic marker
     // never shows up.
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The applier only needs a ruleset (no seccomp).
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
 
     var scratch = Scratch{};
     try scratch.create();
@@ -549,6 +573,154 @@ test "T-3: the profile module reports a failed rule without writing to stdout or
     try testing.expectEqual(@as(usize, 0), stderr_len);
 }
 
+test "T-3: the base rules cover the ELF loader of every distribution" {
+    // The kernel opens the ELF interpreter with FMODE_EXEC, so a jail that
+    // does not grant EXECUTE on the loader's tree cannot start ANY
+    // dynamically-linked tool: the child dies with 127 before the tool
+    // runs. The loader lives in a different place on every distribution
+    // (/lib64 on a Debian-style host, /usr/lib on an Arch-style one), so
+    // every candidate must be covered by a granted rule.
+    const loaders = [_][]const u8{
+        "/usr/lib/ld-linux-x86-64.so.2",
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-x86_64.so.2",
+        "/lib/ld-musl-x86_64.so.1",
+    };
+    for (loaders) |loader| {
+        var covered = false;
+        for (baseRules()) |rule| {
+            if (!rule.access.execute) continue;
+            if (!std.mem.startsWith(u8, loader, rule.path)) continue;
+            // The rule's path must end on a path COMPONENT: "/lib" does not
+            // cover "/lib64/...".
+            if (loader.len == rule.path.len or loader[rule.path.len] == '/') covered = true;
+        }
+        try testing.expect(covered);
+    }
+}
+
+test "T-3: a rule path with an embedded NUL is rejected, not silently truncated" {
+    // The applier only needs a ruleset (no seccomp).
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
+
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    // The directory the path RESOLVES to when the kernel stops at the
+    // first NUL: it EXISTS, so an applier that copies the whole slice
+    // would attach the rule HERE and count it as applied.
+    var truncated = CPath{};
+    _ = truncated.format("{s}/v-nul", .{root});
+    try makeDir(truncated.cstr());
+
+    // The DECLARED path carries a NUL in the middle.
+    var declared = VPath{};
+    _ = declared.format("{s}/v-nul\x00/child", .{root});
+
+    var rules: [2]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    rules[1] = .{ .path = declared.slice(), .access = .{ .read = true } };
+
+    var report: sandbox_profile.ApplyReport = undefined;
+    const outcome = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &report);
+    switch (outcome) {
+        .applied => return error.NulPathWasSilentlyTruncated,
+        .failed => |failure| {
+            // EINVAL: an invalid path, NOT an absent optional hint. The
+            // rule was DECLARED and could not be applied — a silent skip
+            // would be a fail-open, and `absent` would claim a grant that
+            // never happened.
+            try testing.expectEqual(@as(u32, 22), failure.errno); // EINVAL
+            try testing.expectEqualStrings(declared.slice(), failure.path);
+        },
+    }
+}
+
+test "T-3: a failed rule reads back as failed, and an unvisited rule is not absent" {
+    // The applier only needs a ruleset (no seccomp).
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
+
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    // rules[0] applies, rules[1] fails (ENOTDIR), rules[2] is never
+    // reached: the applier stops at the first failure.
+    var real = CPath{};
+    _ = real.format("{s}/real", .{root});
+    try writeFile(real.cstr(), "not a directory");
+    var broken = CPath{};
+    const broken_path = broken.format("{s}/real/child", .{root});
+
+    var rules: [3]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    rules[1] = .{ .path = broken_path, .access = .{ .read = true } };
+    rules[2] = .{ .path = "/tmp", .access = .{ .read = true } };
+
+    var report: sandbox_profile.ApplyReport = undefined;
+    const outcome = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &report);
+    switch (outcome) {
+        .applied => return error.FailedRuleWasNotReported,
+        .failed => |failure| {
+            try testing.expectEqualStrings(broken_path, failure.path);
+            // The FAILED rule must not read back as `absent`: it was
+            // declared and it could NOT be applied.
+            try testing.expectEqual(sandbox_profile.RuleState.failed, report.stateAt(1));
+            // The rule AFTER the failure was never visited: it must not
+            // read back as `absent` either.
+            try testing.expectEqual(sandbox_profile.RuleState.unvisited, report.stateAt(2));
+            // Only the rule that really applied counts as applied, and
+            // nothing was absent.
+            try testing.expectEqual(@as(usize, 1), report.applied_count);
+            try testing.expectEqual(@as(usize, 0), report.absent_count);
+            // The DECLARED count is reported even though the applier
+            // stopped early.
+            try testing.expectEqual(rules.len, report.rule_count);
+        },
+    }
+}
+
+test "T-3: an argument that is not NUL-terminated still reaches execve intact" {
+    // The tool must RUN, so the child needs both filters.
+    if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
+
+    var scratch = Scratch{};
+    try scratch.create();
+    defer scratch.destroy();
+    const root = scratch.root.buf[0..scratch.root.len];
+
+    var rules: [7]sandbox_profile.PathRule = undefined;
+    rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
+    for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
+
+    // argv[0] as the RUNTIME produces it: a token WITHOUT a sentinel
+    // (parse_argv's allocator.dupe). The byte right after the token is
+    // NOT NUL, so an execve that reads the slice as a C string would exec
+    // "/bin/trueX" — a different path than the one the rule covers.
+    var arg: [16]u8 = undefined;
+    @memcpy(arg[0..9], "/bin/true");
+    arg[9] = 'X';
+    const argv = [_][]const u8{arg[0..9]};
+
+    var sub = try sandbox.Sandbox.spawnToolSubprocess(
+        testing.allocator,
+        profileOf(&rules),
+        &argv,
+        &[_][*:0]const u8{},
+        null,
+    );
+    defer sub.deinit();
+    const status = try sub.wait();
+
+    // The tool ran: the exec name was the DECLARED one.
+    try testing.expect(std.os.linux.W.IFEXITED(status));
+    try testing.expectEqual(@as(u8, 0), std.os.linux.W.EXITSTATUS(status));
+}
+
 // =============================================================================
 // Independent-verifier regression guards (S1..S5) — V-R1..V-R7.
 //
@@ -585,6 +757,33 @@ fn fileExists(path: [*:0]const u8) bool {
     if (rc >= 0x8000_0000_0000_0000) return false;
     _ = std.os.linux.close(@as(i32, @intCast(rc)));
     return true;
+}
+
+/// True when the path exists on this host. The applier opens it with O_PATH
+/// and reports ENOENT as `absent`, so this uses the very same open.
+fn pathExists(path: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    if (path.len + 1 > buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const rc = std.os.linux.open(@ptrCast(&buf), .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (rc >= 0x8000_0000_0000_0000) return false;
+    _ = std.os.linux.close(@as(i32, @intCast(rc)));
+    return true;
+}
+
+/// How many of the OPTIONAL rules the applier will report as `absent` on
+/// THIS host: every optional rule whose path does not exist here. The count
+/// is derived from the host, not hard-coded — the shared base rules carry
+/// the optional loader trees, and a host without them has more absent rules
+/// than one with them.
+fn absentOptionalCount(rules: []const sandbox_profile.PathRule) usize {
+    var count: usize = 0;
+    for (rules) |rule| {
+        if (!rule.optional) continue;
+        if (!pathExists(rule.path)) count += 1;
+    }
+    return count;
 }
 
 const Obs = struct { status: u32, stdout_len: usize };
@@ -628,6 +827,10 @@ fn spawnObserved(
 /// The whole fail-closed contract in one assertion block: exit 125, empty
 /// stdout, EXACTLY ONE stderr line naming the rule path and the errno, and
 /// the tool never ran (S1 + S2 + S5).
+///
+/// `want_path` is the rule path the diagnostic MUST name (null when the
+/// case does not pin it: a path with control bytes is sanitized on the
+/// way out, so it cannot be compared verbatim).
 fn expectFailClosed(
     root: []const u8,
     name: []const u8,
@@ -635,6 +838,7 @@ fn expectFailClosed(
     argv: []const []const u8,
     marker: *const VPath,
     want_errno: []const u8,
+    want_path: ?[]const u8,
 ) !void {
     var sp = VPath{};
     _ = sp.format("{s}/v-{s}.err", .{ root, name });
@@ -653,6 +857,11 @@ fn expectFailClosed(
     try testing.expect(std.mem.indexOf(u8, stderr, "\r") == null);
     try testing.expect(std.mem.indexOf(u8, stderr, diagnostic_marker) != null);
     try testing.expect(std.mem.indexOf(u8, stderr, want_errno) != null);
+    // The line must NAME the rule that failed: a marker + errno is not
+    // enough to tell WHICH rule the operator has to fix.
+    if (want_path) |path| {
+        try testing.expect(std.mem.indexOf(u8, stderr, path) != null);
+    }
     try testing.expect(!fileExists(marker.cstr()));
 }
 
@@ -722,7 +931,9 @@ fn markerAndArgv(root: []const u8, name: []const u8, m: *VPath, cmd: *VPath) [3]
 }
 
 test "V-R1 (S1/S2/S5): every errno class of an unappliable rule aborts with 125 and one line" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The child aborts at 125, BEFORE the seccomp filter: a ruleset is
+    // all this test needs.
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -763,20 +974,22 @@ test "V-R1 (S1/S2/S5): every errno class of an unappliable rule aborts with 125 
         // EACCES fixture: the mode-000 directory is traversable and the
         // missing child yields ENOENT instead.
         if (c.skip_on_dac_bypass and dacBypassEffective()) continue;
-        var rules: [6]sandbox_profile.PathRule = undefined;
+        var rules: [8]sandbox_profile.PathRule = undefined;
         rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
         for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-        rules[5] = .{ .path = c.path, .access = c.access };
+        rules[7] = .{ .path = c.path, .access = c.access };
 
         var m = VPath{};
         var cmd = VPath{};
         const argv = markerAndArgv(root, c.name, &m, &cmd);
-        try expectFailClosed(root, c.name, &rules, &argv, &m, c.errno);
+        try expectFailClosed(root, c.name, &rules, &argv, &m, c.errno, null);
     }
 }
 
 test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to absent" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The child aborts at 125 (before seccomp) and the applier only needs
+    // a ruleset.
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -801,23 +1014,23 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
         // Same privileged-run caveat as in V-R1: with DAC bypass the
         // mode-000 fixture yields ENOENT, not EACCES.
         if (std.mem.eql(u8, c.name, "opt-eacces") and dacBypassEffective()) continue;
-        var rules: [6]sandbox_profile.PathRule = undefined;
+        var rules: [8]sandbox_profile.PathRule = undefined;
         rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
         for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-        rules[5] = .{ .path = c.path, .access = .{ .read = true }, .optional = true };
+        rules[7] = .{ .path = c.path, .access = .{ .read = true }, .optional = true };
 
         var m = VPath{};
         var cmd = VPath{};
         const argv = markerAndArgv(root, c.name, &m, &cmd);
-        try expectFailClosed(root, c.name, &rules, &argv, &m, c.errno);
+        try expectFailClosed(root, c.name, &rules, &argv, &m, c.errno, null);
     }
 
     // The ONLY exception: optional + ENOENT. It is reported as `absent` and
     // the sandbox runs.
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = fx.missing.slice(), .access = .{ .read = true }, .optional = true };
+    rules[7] = .{ .path = fx.missing.slice(), .access = .{ .read = true }, .optional = true };
 
     var report: sandbox_profile.ApplyReport = undefined;
     const outcome = try sandbox_profile.buildFromProfile(testing.allocator, profileOf(&rules), &report);
@@ -826,15 +1039,21 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
             var ruleset = a;
             defer ruleset.deinit();
             try testing.expectEqual(rules.len, report.applied_count + report.absent_count);
-            try testing.expectEqual(@as(usize, 1), report.absent_count);
-            try testing.expectEqual(sandbox_profile.RuleState.absent, report.stateAt(5));
+            // The absent rules are exactly the optional ones whose path does
+            // not exist on THIS host (the loader trees and the missing path
+            // this test declares). A host without the loader trees has more
+            // than one: the expectation follows the host, the conservation
+            // above does not move.
+            try testing.expectEqual(absentOptionalCount(&rules), report.absent_count);
+            try testing.expectEqual(sandbox_profile.RuleState.absent, report.stateAt(7));
         },
         .failed => return error.OptionalEnoentMustNotFail,
     }
 }
 
 test "V-R3 (S2): a failing rule whose path is 600 bytes long still prints ONE diagnostic line" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The child aborts at 125 (before seccomp): a ruleset is enough.
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -862,19 +1081,23 @@ test "V-R3 (S2): a failing rule whose path is 600 bytes long still prints ONE di
     _ = long.format("{s}", .{pad[0..n]});
     try testing.expectEqual(@as(usize, 600), long.len);
 
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = long.slice(), .access = .{ .read = true } };
+    rules[7] = .{ .path = long.slice(), .access = .{ .read = true } };
 
     var m = VPath{};
     var cmd = VPath{};
     const argv = markerAndArgv(root, "long-rule", &m, &cmd);
-    try expectFailClosed(root, "long-rule", &rules, &argv, &m, "errno=2");
+    // The long path is BELOW the truncation threshold (1024 bytes), so the
+    // diagnostic must name it WHOLE: a line that carries the marker and the
+    // errno but not the path leaves the operator with nothing to fix.
+    try expectFailClosed(root, "long-rule", &rules, &argv, &m, "errno=2", long.slice());
 }
 
 test "V-R4 (S2): a failing TOOL rule with a long argv[0] still prints ONE diagnostic line" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The child aborts at 125 (before seccomp): a ruleset is enough.
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -895,7 +1118,7 @@ test "V-R4 (S2): a failing TOOL rule with a long argv[0] still prints ONE diagno
     _ = deep.format("{s}/{s}/{s}/{s}/loop", .{ root, c1[0..], c2[0..], c3[0..] });
     try makeSymLink(deep.cstr(), deep.cstr());
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -913,16 +1136,21 @@ test "V-R4 (S2): a failing TOOL rule with a long argv[0] still prints ONE diagno
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, "\n"));
     try testing.expect(std.mem.indexOf(u8, stderr, diagnostic_marker) != null);
     try testing.expect(std.mem.indexOf(u8, stderr, "errno=40") != null);
+    // The long tool path is BELOW the truncation threshold (1024 bytes), so
+    // the diagnostic must name it WHOLE: the marker and the errno alone do
+    // not tell the operator WHICH path failed.
+    try testing.expect(std.mem.indexOf(u8, stderr, deep.slice()) != null);
 }
 
 test "V-R5 (S1): exit 125 is distinguishable from 127 (execve) and from the tool's own code" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The child reaches execve, so it needs both filters.
+    if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
     const root = scratch.root.buf[0..scratch.root.len];
 
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
@@ -977,7 +1205,8 @@ fn countOpenFds() usize {
 }
 
 test "V-R6 (S4): a failing buildFromProfile does not leak the Landlock ruleset fd" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The applier only needs a ruleset (no seccomp).
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -1023,7 +1252,8 @@ test "V-R6 (S4): a failing buildFromProfile does not leak the Landlock ruleset f
 }
 
 test "V-R8 (S2): a rule path with newline and carriage-return bytes still yields ONE line" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The child aborts at 125 (before seccomp): a ruleset is enough.
+    if (!sandbox.Sandbox.canCreateLandlockRuleset()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -1034,15 +1264,17 @@ test "V-R8 (S2): a rule path with newline and carriage-return bytes still yields
     var nl = VPath{};
     const nl_path = nl.format("{s}/v-nl\na\rb", .{root});
 
-    var rules: [6]sandbox_profile.PathRule = undefined;
+    var rules: [8]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
-    rules[5] = .{ .path = nl_path, .access = .{ .read = true } };
+    rules[7] = .{ .path = nl_path, .access = .{ .read = true } };
 
     var m = VPath{};
     var cmd = VPath{};
     const argv = markerAndArgv(root, "nl", &m, &cmd);
-    try expectFailClosed(root, "nl", &rules, &argv, &m, "errno=2");
+    // The path carries control bytes: it is sanitized on the way out, so
+    // it CANNOT be compared verbatim.
+    try expectFailClosed(root, "nl", &rules, &argv, &m, "errno=2", null);
 }
 
 test "V-R9: the DAC-bypass detection parses only the CapEff line" {
@@ -1070,7 +1302,8 @@ test "V-R9: the DAC-bypass detection parses only the CapEff line" {
 }
 
 test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE directory runs" {
-    sandbox.Sandbox.checkKernelSupport() catch return;
+    // The tool must RUN, so the child needs both filters.
+    if (!sandbox.Sandbox.canEnforceSandbox()) return error.SkipZigTest;
     var scratch = Scratch{};
     try scratch.create();
     defer scratch.destroy();
@@ -1091,7 +1324,7 @@ test "V-R7 (S3): a symlinked tool binary outside every declared EXECUTE director
     try makeSymLink(tool.cstr(), link.cstr());
 
     // The declared policy grants NO execute on the tool's directory.
-    var rules: [5]sandbox_profile.PathRule = undefined;
+    var rules: [7]sandbox_profile.PathRule = undefined;
     rules[0] = .{ .path = root, .access = .{ .read = true, .write = true } };
     for (baseRules(), 0..) |rule, i| rules[i + 1] = rule;
 
