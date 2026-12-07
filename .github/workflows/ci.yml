@@ -12,11 +12,11 @@ env:
 jobs:
   test:
     name: zig build test (${{ matrix.os }})
-    # The runner image is PINNED, never a floating tag: with ubuntu-latest,
-    # GitHub can change the environment without the repo changing and the
-    # gate breaks on its own (it did, on 2026-10-30). To move the image,
-    # change this line AND the guard in tests/toolchain_pins.zig (S7), and
-    # say why in odd/tasks/ci-pinned-runner-and-timeout.md.
+    # The runner image is PINNED, never a floating tag: with a floating tag
+    # GitHub can change the environment without the repo changing and the gate
+    # breaks on its own (it did, on 2026-10-30). To move the image, change
+    # this line and record why in odd/tasks/ci-pinned-runner-and-timeout.md
+    # (the S7 guard only forbids the FLOATING tags, so it needs no edit).
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -65,6 +65,12 @@ pub const GuardError = error{
     GgaMentionFound,
     /// tools/local-ci.sh does not compare the image's Zig against the pin.
     StaleImageGuardMissing,
+    /// The CI workflow declares a floating runner image (ubuntu-latest).
+    FloatingRunnerTag,
+    /// The CI workflow declares no job at all.
+    NoJobFound,
+    /// A CI job declares no timeout-minutes.
+    JobWithoutTimeout,
 } || std.Io.Dir.ReadFileAllocError;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -928,12 +934,129 @@ const floating_runner_tags = [_][]const u8{
     "windows-latest",
 };
 
-fn countOccurrences(text: []const u8, needle: []const u8) usize {
+/// One runner image the workflow declares.
+const DeclaredRunner = struct {
+    /// The image exactly as the workflow writes it.
+    image: []const u8,
+    /// The 1-based line it was declared on.
+    line: usize,
+};
+
+const max_declared_runners = 32;
+const max_workflow_jobs = 32;
+
+/// Collect every runner image the workflow declares:
+///   * the `os:` list of a matrix, in FLOW style (`os: [a, b]`) and in BLOCK
+///     style (`os:` followed by `- a` lines) — both are valid YAML and both
+///     decide where the job really runs;
+///   * the literal value of a `runs-on:`.
+/// A `runs-on: ${{ matrix.os }}` is an EXPRESSION, not an image: the matrix it
+/// points at is collected through its own `os:` list. Comment lines are
+/// ignored: naming a floating tag in prose is harmless.
+fn collectDeclaredRunners(text: []const u8, out: *[max_declared_runners]DeclaredRunner) usize {
     var count: usize = 0;
+    var line_no: usize = 0;
     var offset: usize = 0;
-    while (std.mem.indexOfPos(u8, text, offset, needle)) |pos| {
+    while (offset <= text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
+        const line = text[offset..end];
+        const next_offset = end + 1;
+        line_no += 1;
+
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') {
+            offset = next_offset;
+            continue;
+        }
+
+        if (std.mem.indexOf(u8, line, "os:")) |pos| {
+            const after = std.mem.trim(u8, line[pos + 3 ..], " \t");
+            if (after.len == 0) {
+                // Block style: the images are the following `- image` lines.
+                var look = next_offset;
+                var look_line = line_no + 1;
+                while (look < text.len) {
+                    const look_end = std.mem.indexOfScalarPos(u8, text, look, '\n') orelse text.len;
+                    const look_text = std.mem.trim(u8, text[look..look_end], " \t");
+                    if (!std.mem.startsWith(u8, look_text, "- ")) break;
+                    const image = std.mem.trim(u8, look_text[2..], " \t\"'");
+                    if (image.len != 0 and count < out.len) {
+                        out[count] = .{ .image = image, .line = look_line };
+                        count += 1;
+                    }
+                    look = look_end + 1;
+                    look_line += 1;
+                }
+            } else if (after[0] == '[') {
+                // Flow style: `os: [a, b]`.
+                const close = std.mem.indexOfScalar(u8, after, ']') orelse after.len;
+                var it = std.mem.splitScalar(u8, after[1..close], ',');
+                while (it.next()) |raw| {
+                    const image = std.mem.trim(u8, raw, " \t\"'");
+                    if (image.len == 0) continue;
+                    if (count >= out.len) break;
+                    out[count] = .{ .image = image, .line = line_no };
+                    count += 1;
+                }
+            }
+        }
+
+        if (std.mem.indexOf(u8, line, "runs-on:")) |pos| {
+            const value = std.mem.trim(u8, line[pos + 8 ..], " \t\"'");
+            if (value.len == 0) continue;
+            if (count >= out.len) break;
+            out[count] = .{ .image = value, .line = line_no };
+            count += 1;
+        }
+
+        offset = next_offset;
+    }
+    return count;
+}
+
+/// Collect the CI jobs that declare no `timeout-minutes`, by line. A job is
+/// a key at two-space indentation under `jobs:`; its block runs until the
+/// next job key. Counting occurrences of the string instead would be fooled
+/// by a comment and would miss a job that declares no `runs-on:`.
+fn collectJobsWithoutTimeout(text: []const u8, out: *[max_workflow_jobs]usize) usize {
+    var count: usize = 0;
+    var in_jobs = false;
+    var job_line: usize = 0;
+    var job_has_timeout = false;
+
+    var line_no: usize = 0;
+    var offset: usize = 0;
+    while (offset <= text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
+        const raw = text[offset..end];
+        const next_offset = end + 1;
+        line_no += 1;
+        const trimmed = std.mem.trim(u8, raw, " \t");
+
+        if (std.mem.eql(u8, trimmed, "jobs:")) {
+            in_jobs = true;
+        } else if (in_jobs and trimmed.len != 0 and trimmed[0] != '#') {
+            // A job key: exactly two spaces of indentation, then a name and a
+            // colon. Anything deeper belongs to the job's body.
+            const is_job_key = raw.len >= 3 and raw[0] == ' ' and raw[1] == ' ' and
+                raw[2] != ' ' and trimmed[trimmed.len - 1] == ':';
+            if (is_job_key) {
+                if (job_line != 0 and !job_has_timeout and count < out.len) {
+                    out[count] = job_line;
+                    count += 1;
+                }
+                job_line = line_no;
+                job_has_timeout = false;
+            } else if (job_line != 0 and !job_has_timeout) {
+                if (std.mem.indexOf(u8, trimmed, "timeout-minutes:") != null) job_has_timeout = true;
+            }
+        }
+
+        offset = next_offset;
+    }
+    if (job_line != 0 and !job_has_timeout and count < out.len) {
+        out[count] = job_line;
         count += 1;
-        offset = pos + needle.len;
     }
     return count;
 }
@@ -942,39 +1065,32 @@ test "S7: the CI workflow pins the runner image and bounds every job" {
     const text = try readRepoFile(".github/workflows/ci.yml");
     defer testing.allocator.free(text);
 
-    // Only the lines that DECLARE the runner matter: a floating tag named in
-    // a comment (this file's own documentation) is harmless, one in a
-    // `runs-on:` or a matrix `os:` is not.
-    var line_no: usize = 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        line_no += 1;
-        const declares_runner = std.mem.indexOf(u8, line, "runs-on:") != null or
-            std.mem.indexOf(u8, line, "os: [") != null;
-        if (!declares_runner) continue;
+    var runners: [max_declared_runners]DeclaredRunner = undefined;
+    const declared = collectDeclaredRunners(text, &runners);
+    if (declared == 0) {
+        std.debug.print("\n[S7] .github/workflows/ci.yml declares no runner image\n", .{});
+        return error.NoJobFound;
+    }
+    for (runners[0..declared]) |runner| {
         for (floating_runner_tags) |tag| {
-            if (std.mem.indexOf(u8, line, tag) == null) continue;
+            if (!std.mem.eql(u8, runner.image, tag)) continue;
             std.debug.print(
                 "\n[S7] .github/workflows/ci.yml:{d} declares the floating runner tag '{s}':\n" ++
                     "      pin an explicit image (for example ubuntu-24.04) so the gate\n" ++
                     "      cannot break because GitHub moved the image.\n",
-                .{ line_no, tag },
+                .{ runner.line, tag },
             );
             return error.FloatingRunnerTag;
         }
     }
 
-    const jobs = countOccurrences(text, "runs-on:");
-    if (jobs == 0) {
-        std.debug.print("\n[S7] .github/workflows/ci.yml declares no job\n", .{});
-        return error.NoJobFound;
-    }
-    const timeouts = countOccurrences(text, "timeout-minutes:");
-    if (timeouts < jobs) {
+    var jobless: [max_workflow_jobs]usize = undefined;
+    const without_timeout = collectJobsWithoutTimeout(text, &jobless);
+    if (without_timeout != 0) {
         std.debug.print(
-            "\n[S7] .github/workflows/ci.yml declares {d} job(s) but only {d} timeout-minutes:\n" ++
+            "\n[S7] .github/workflows/ci.yml:{d} declares a job with no timeout-minutes:\n" ++
                 "      every job needs its own ceiling.\n",
-            .{ jobs, timeouts },
+            .{jobless[0]},
         );
         return error.JobWithoutTimeout;
     }

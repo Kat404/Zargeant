@@ -266,26 +266,6 @@ Zig 0.17.0 added three capabilities worth reaching for instead of raw commands: 
 
 ---
 
-### 10.1 The CI runner image is PINNED (decision, not cosmetics)
-
-`.github/workflows/ci.yml` runs on **`ubuntu-24.04`**, never on a floating tag
-(`ubuntu-latest`). A floating tag lets GitHub change the environment without
-the repo changing: the gate then breaks on its own and nobody can review or
-reproduce the image it broke on. It happened — `main` was red from 2026-10-30
-because of an image change, not a code change (issue #66).
-
-**How to move the image**: change `os: [ubuntu-24.04]` and `runs-on:
-ubuntu-24.04` in `.github/workflows/ci.yml`, keep every job's
-`timeout-minutes` (a job without a ceiling can hang for the runner's whole
-360-minute default), and record why in
-`odd/tasks/ci-pinned-runner-and-timeout.md`. The guard
-`tests/toolchain_pins.zig` (S7) fails the build if a floating tag comes back
-or if a job loses its `timeout-minutes`.
-
-**Timeouts**: the `test` job runs the whole suite three times (Debug +
-ReleaseSafe + ReleaseFast), so it gets 30 minutes; `strict-tdd` is a grep over
-`src/*.zig` and gets 10.
-
 ## 10. Pre-Merge QA Gate Ordering (Learn from history)
 
 **Rule**: Run QA gates in this order before any merge to `main` or release:
@@ -312,3 +292,22 @@ ReleaseSafe + ReleaseFast), so it gets 30 minutes; `strict-tdd` is a grep over
 
 **Embedded tests**: the `std.zig.Server` `--listen=-` IPC hang that used to make them best-effort is **fixed** (§9.2) — the umbrella artifact now runs with `stdio = .inherit`, so `just test-embedded` and the `test-embedded` CI step are deterministic. The only remaining caveat is environmental: a container that denies `seccomp(SECCOMP_SET_MODE_FILTER)` makes the fail-closed sandbox child exit 123, and ~6 umbrella tests fail with `expected 0, found 123`.
 
+### 10.1 The CI runner image is PINNED (decision, not cosmetics)
+
+`.github/workflows/ci.yml` runs on **`ubuntu-24.04`**, never on a floating tag
+(`ubuntu-latest`). A floating tag lets GitHub change the environment without
+the repo changing: the gate then breaks on its own and nobody can review or
+reproduce the image it broke on. It happened — `main` was red from 2026-10-30
+because of an image change, not a code change (issue #66).
+
+**How to move the image**: change `os: [ubuntu-24.04]` and `runs-on:
+ubuntu-24.04` in `.github/workflows/ci.yml`, keep every job's
+`timeout-minutes` (a job without a ceiling can hang for the runner's whole
+360-minute default), and record why in
+`odd/tasks/ci-pinned-runner-and-timeout.md`. The guard
+`tests/toolchain_pins.zig` (S7) fails the build if a floating tag comes back
+or if a job loses its `timeout-minutes`.
+
+**Timeouts**: the `test` job runs the whole suite three times (Debug +
+ReleaseSafe + ReleaseFast), so it gets 30 minutes; `strict-tdd` is a grep over
+`src/*.zig` and gets 10.
