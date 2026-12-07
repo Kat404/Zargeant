@@ -264,7 +264,7 @@ test "key-event intercept: write to cancel_pipe[1] is observable on cancel_pipe[
     //    b. revents has POLL.IN set
     //    c. wall-clock elapsed < 10ms (kernel roundtrip is microseconds;
     //       relaxed from < 1ms to < 10ms for CI runner flakiness — github
-    //       actions ubuntu-latest under load frequently exceeds 1ms but
+    //       actions on the pinned CI image under load frequently exceeds 1ms but
     //       reliably completes under 10ms. The CAP-09 invariant is about
     //       the pipe being synchronous, not about hitting a tight ms
     //       budget; see engram obs zargeant/session-summary/2026-09-24

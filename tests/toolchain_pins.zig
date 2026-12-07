@@ -65,6 +65,14 @@ pub const GuardError = error{
     GgaMentionFound,
     /// tools/local-ci.sh does not compare the image's Zig against the pin.
     StaleImageGuardMissing,
+    /// The CI workflow mentions a floating runner image (ubuntu-latest).
+    FloatingRunnerTag,
+    /// The CI workflow declares no job the guard can read.
+    NoJobFound,
+    /// A CI job declares no timeout-minutes of its own.
+    JobWithoutTimeout,
+    /// The CI workflow declares more jobs than the guard accepts.
+    TooManyWorkflowJobs,
 } || std.Io.Dir.ReadFileAllocError;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -908,5 +916,177 @@ test "S5: tools/local-ci.sh reports the mismatch and re-bakes the CI image" {
             .{local_ci_path},
         );
         return error.StaleImageGuardMissing;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// S7 — the CI runner image and the per-job timeouts
+//
+// A floating runner tag (ubuntu-latest) lets GitHub change the environment
+// without the repo changing: the gate then breaks on its own, and nobody can
+// review or reproduce the image it broke on. And a job without a timeout can
+// hang for the whole runner budget (GitHub's default is 360 minutes).
+//
+// The runner check is deliberately NOT a YAML parser: a floating tag is
+// forbidden ANYWHERE in the workflow, whatever shape declares it (a matrix
+// list, a matrix mapping entry, an array-valued runs-on, a value with a
+// trailing comment). A tag named in a comment is refused too — the message
+// says so — because "no floating tag in this file" is the contract the
+// documented bump procedure relies on.
+//
+// The timeout check IS structural, because a timeout has to belong to a job:
+// the job keys are found by their indentation under `jobs:`, and only a
+// timeout at the job's OWN level counts — a step-level timeout-minutes is a
+// different key and does not bound the job.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The runner tags that float. GitHub may move them to a new image at any
+/// moment, without the repo changing.
+const floating_runner_tags = [_][]const u8{
+    "ubuntu-latest",
+    "macos-latest",
+    "windows-latest",
+};
+
+const max_workflow_jobs = 32;
+
+/// One CI job of the workflow.
+const WorkflowJob = struct {
+    /// The job's name, as written.
+    name: []const u8,
+    /// The 1-based line its key is on.
+    line: usize,
+    /// Whether the job declares its own timeout-minutes.
+    has_timeout: bool,
+};
+
+/// The text of a YAML line without its trailing comment. A '#' opens a
+/// comment only at the start of the line or after a space.
+fn stripYamlComment(line: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] != '#') continue;
+        if (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t') return line[0..i];
+    }
+    return line;
+}
+
+/// The number of leading spaces of a line.
+fn indentOf(line: []const u8) usize {
+    var n: usize = 0;
+    while (n < line.len and line[n] == ' ') n += 1;
+    return n;
+}
+
+/// Collect the CI jobs of the workflow and whether each declares its own
+/// `timeout-minutes`.
+///
+/// A job is a key under `jobs:`: the indentation of the first key after it
+/// fixes the job level, and a job key is a line at that level whose
+/// comment-stripped text ends with ':'. A `timeout-minutes:` counts only at
+/// the job's own level (one level deeper than the job key): a step-level
+/// timeout is a different key and does not bound the job.
+///
+/// Fails closed: a job without its own ceiling, and a workflow with more
+/// jobs than the guard accepts, are errors — never a silent pass.
+fn collectWorkflowJobs(text: []const u8, out: *[max_workflow_jobs]WorkflowJob) GuardError!usize {
+    var count: usize = 0;
+    var in_jobs = false;
+    var job_indent: ?usize = null;
+
+    var line_no: usize = 0;
+    var offset: usize = 0;
+    while (offset <= text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, offset, '\n') orelse text.len;
+        const raw = text[offset..end];
+        const next_offset = end + 1;
+        line_no += 1;
+        const trimmed = std.mem.trim(u8, stripYamlComment(raw), " \t");
+
+        if (std.mem.eql(u8, trimmed, "jobs:")) {
+            in_jobs = true;
+        } else if (in_jobs and trimmed.len != 0) {
+            const indent = indentOf(raw);
+            if (job_indent == null) {
+                // The first key under `jobs:` fixes the job level. A key at
+                // column zero ends the section.
+                if (indent == 0) {
+                    in_jobs = false;
+                } else {
+                    job_indent = indent;
+                }
+            }
+            if (job_indent) |job_level| {
+                if (indent == job_level and trimmed[trimmed.len - 1] == ':') {
+                    // A new job key: the previous one must be bounded.
+                    if (count > 0 and !out[count - 1].has_timeout) {
+                        std.debug.print(
+                            "\n[S7] .github/workflows/ci.yml:{d} job '{s}' declares no timeout-minutes:\n" ++
+                                "      every job needs its own ceiling.\n",
+                            .{ out[count - 1].line, out[count - 1].name },
+                        );
+                        return error.JobWithoutTimeout;
+                    }
+                    if (count >= out.len) return error.TooManyWorkflowJobs;
+                    out[count] = .{
+                        .name = trimmed[0 .. trimmed.len - 1],
+                        .line = line_no,
+                        .has_timeout = false,
+                    };
+                    count += 1;
+                } else if (count > 0 and indent == job_level + 2 and
+                    std.mem.startsWith(u8, trimmed, "timeout-minutes:"))
+                {
+                    // A timeout at the job's own level bounds the job. A
+                    // step-level one (deeper) does not.
+                    out[count - 1].has_timeout = true;
+                }
+            }
+        }
+
+        offset = next_offset;
+    }
+    if (count > 0 and !out[count - 1].has_timeout) {
+        std.debug.print(
+            "\n[S7] .github/workflows/ci.yml:{d} job '{s}' declares no timeout-minutes:\n" ++
+                "      every job needs its own ceiling.\n",
+            .{ out[count - 1].line, out[count - 1].name },
+        );
+        return error.JobWithoutTimeout;
+    }
+    return count;
+}
+
+test "S7: the CI workflow pins the runner image and bounds every job" {
+    const text = try readRepoFile(".github/workflows/ci.yml");
+    defer testing.allocator.free(text);
+
+    // A floating tag is forbidden ANYWHERE in the workflow, whatever shape
+    // declares it: a matrix list, a matrix mapping entry, an array-valued
+    // runs-on, or a value carrying a trailing comment. A tag named in a
+    // comment is refused too — the message says so — because "no floating
+    // tag in this file" is the contract the documented bump procedure
+    // relies on.
+    for (floating_runner_tags) |tag| {
+        if (std.mem.indexOf(u8, text, tag) == null) continue;
+        std.debug.print(
+            "\n[S7] .github/workflows/ci.yml mentions the floating runner tag '{s}':\n" ++
+                "      pin an explicit image (for example ubuntu-24.04) so the gate\n" ++
+                "      cannot break because GitHub moved the image. The tag must not\n" ++
+                "      appear in the file at all, not even in a comment.\n",
+            .{tag},
+        );
+        return error.FloatingRunnerTag;
+    }
+
+    var jobs: [max_workflow_jobs]WorkflowJob = undefined;
+    const job_count = try collectWorkflowJobs(text, &jobs);
+    if (job_count == 0) {
+        std.debug.print(
+            "\n[S7] .github/workflows/ci.yml declares no job the guard can read:\n" ++
+                "      a job the guard cannot see is a job it cannot bound.\n",
+            .{},
+        );
+        return error.NoJobFound;
     }
 }
