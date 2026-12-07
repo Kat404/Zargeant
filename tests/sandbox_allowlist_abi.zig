@@ -54,6 +54,11 @@ const AbiState = enum {
 const AbiEntry = struct { name: [32]u8 = undefined, len: u8 = 0, nr: u32 = 0 };
 var abi: [512]AbiEntry = undefined;
 var abi_len: usize = 0;
+/// The highest syscall number the loaded table assigns. A number ABOVE it
+/// is simply UNKNOWN to that table (a newer syscall, e.g. the 5.16..5.18
+/// ones the allowlist carries) — NOT a hole. A number BELOW it that the
+/// table does not assign IS a genuine hole.
+var abi_max_nr: u32 = 0;
 var abi_state: ?AbiState = null;
 var file_buf: [2 * 1024 * 1024]u8 = undefined;
 
@@ -100,6 +105,7 @@ fn loadAbi() AbiState {
 fn loadAbiFrom(paths: []const []const u8) AbiState {
     var local: [512]AbiEntry = undefined;
     var local_len: usize = 0;
+    var local_max: u32 = 0;
     for (paths) |path| {
         const src = readFileBytes(path, &file_buf) orelse continue;
         local_len = 0;
@@ -119,11 +125,13 @@ fn loadAbiFrom(paths: []const []const u8) AbiState {
             @memcpy(e.name[0..name.len], name);
             e.len = @intCast(name.len);
             e.nr = nr;
+            local_max = @max(local_max, nr);
             local_len += 1;
         }
         if (local_len == 0) return .malformed; // the header yields no record
         @memcpy(abi[0..local_len], local[0..local_len]);
         abi_len = local_len;
+        abi_max_nr = local_max;
         return .loaded;
     }
     return .absent; // no header on this host
@@ -331,9 +339,17 @@ test "S1: every effective-allowlist number exists in the system ABI table (no AB
         .fail => return error.AbiTableMalformed,
         .run => {},
     }
-    // Non-vacuity: the allowlist is not empty.
+    // Non-vacuity: the allowlist is not empty, and the table covers a real
+    // range (a table that assigns nothing would pass every check).
     try testing.expect(effective_allow_syscalls.len >= 300);
+    try testing.expect(abi_max_nr >= 300);
     for (effective_allow_syscalls) |nr| {
+        if (nr > abi_max_nr) {
+            // NEWER than the table this host ships (a Linux 5.15-era header
+            // does not know 449..460): unknown to it, NOT a hole. The hole
+            // test is about the numbers the table's own range covers.
+            continue;
+        }
         if (abiName(nr) == null) {
             std.debug.print("effective allowlist entry {d} is an ABI HOLE\n", .{nr});
             return error.AllowlistEntryIsAnAbiHole;

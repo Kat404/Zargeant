@@ -759,6 +759,33 @@ fn fileExists(path: [*:0]const u8) bool {
     return true;
 }
 
+/// True when the path exists on this host. The applier opens it with O_PATH
+/// and reports ENOENT as `absent`, so this uses the very same open.
+fn pathExists(path: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    if (path.len + 1 > buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const rc = std.os.linux.open(@ptrCast(&buf), .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (rc >= 0x8000_0000_0000_0000) return false;
+    _ = std.os.linux.close(@as(i32, @intCast(rc)));
+    return true;
+}
+
+/// How many of the OPTIONAL rules the applier will report as `absent` on
+/// THIS host: every optional rule whose path does not exist here. The count
+/// is derived from the host, not hard-coded — the shared base rules carry
+/// the optional loader trees, and a host without them has more absent rules
+/// than one with them.
+fn absentOptionalCount(rules: []const sandbox_profile.PathRule) usize {
+    var count: usize = 0;
+    for (rules) |rule| {
+        if (!rule.optional) continue;
+        if (!pathExists(rule.path)) count += 1;
+    }
+    return count;
+}
+
 const Obs = struct { status: u32, stdout_len: usize };
 
 /// Spawn `argv` under `rules` with the child's stderr (fd 2) redirected to
@@ -1012,7 +1039,12 @@ test "V-R2 (S1/S4): PathRule.optional never downgrades a REQUIRED failure to abs
             var ruleset = a;
             defer ruleset.deinit();
             try testing.expectEqual(rules.len, report.applied_count + report.absent_count);
-            try testing.expectEqual(@as(usize, 1), report.absent_count);
+            // The absent rules are exactly the optional ones whose path does
+            // not exist on THIS host (the loader trees and the missing path
+            // this test declares). A host without the loader trees has more
+            // than one: the expectation follows the host, the conservation
+            // above does not move.
+            try testing.expectEqual(absentOptionalCount(&rules), report.absent_count);
             try testing.expectEqual(sandbox_profile.RuleState.absent, report.stateAt(7));
         },
         .failed => return error.OptionalEnoentMustNotFail,
